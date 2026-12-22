@@ -127,22 +127,24 @@ def calc_rwsc(latvec, nx: int = 3):
 
 
 def guess_kmesh(recvec, kcut: float) -> Sequence[int]:
-    """Estimate k-mesh size so that the first shell reaches kcut.
+    """Estimate a k-mesh that contains every k = n @ recvec with |k| < kcut.
+
+    For |k| < kcut the Miller index along axis i obeys |n_i| <= kcut * |a_i| / (2 pi),
+    where a_i are the real-space lattice vectors dual to recvec. This holds for any
+    cell shape (skewed or elongated).
 
     Args:
         recvec (array): Reciprocal lattice vectors, shape (ndim, ndim).
         kcut (float): Desired reciprocal-space cutoff magnitude.
 
     Returns:
-        tuple: Suggested mesh (2*nmax,) per dimension.
+        tuple: Mesh (2*nmax_i + 2,) per dimension; with FFT-style ticks this
+            spans indices -nmax_i-1 .. nmax_i.
     """
-    ndim = len(recvec)
-    # first shell of neighbors in reciprocal space
-    kpts = gen_kvecs(recvec, (3,) * ndim)
-    # determine maximum number of shells needed to reach kcut
-    kmags = jnp.linalg.norm(kpts[1:], axis=-1)
-    nmax = jnp.ceil(kcut / kmags).astype(int).max()
-    kmesh = (2 * nmax,) * ndim
+    latvec = 2 * jnp.pi * jnp.linalg.inv(recvec).T
+    amags = jnp.linalg.norm(latvec, axis=-1)
+    nmax = jnp.ceil(kcut * amags / (2 * jnp.pi)).astype(int)
+    kmesh = tuple(int(2 * n + 2) for n in nmax)
     return kmesh
 
 
@@ -299,7 +301,7 @@ def pos_in_axes(axes, pos, ztol=1e-10):
     return pos0
 
 
-def get_ksphere(raxes, kc, margin=0.2, twist=None):
+def get_ksphere(raxes, kc, margin=0.2, twist=None, positive: bool = False):
     """Generate a set of k-vectors within a sphere of radius kc (+ optional twist).
 
     Args:
@@ -308,6 +310,9 @@ def get_ksphere(raxes, kc, margin=0.2, twist=None):
         margin (float): Internal mesh uses (1+margin)*kc to ensure coverage. Default 0.2.
         twist (array, optional): Twist vector in fractional reciprocal coordinates,
             shape (ndim,); added to all k. Default None (no twist).
+        positive (bool): If True, keep only one of each +-k pair (the half-space
+            selected by gen_indices), e.g. for sums whose terms are equal at k
+            and -k. Default False (full sphere).
 
     Returns:
         array: k-vectors satisfying |k| < kc, shape (nvec, ndim).
@@ -317,7 +322,7 @@ def get_ksphere(raxes, kc, margin=0.2, twist=None):
     qvec = jnp.zeros(ndim)
     if twist is not None:
         qvec = jnp.dot(twist, raxes)
-    kvecs = gen_lattice(raxes, kmesh, kspace=True) + qvec
+    kvecs = gen_lattice(raxes, kmesh, kspace=True, positive=positive) + qvec
     kmags = jnp.linalg.norm(kvecs, axis=-1)
     ksel = kmags < kc
     return kvecs[ksel]

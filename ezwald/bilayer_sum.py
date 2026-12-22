@@ -5,38 +5,13 @@ periodic boundary conditions in-plane and open boundaries out-of-plane.
 Used for bilayer materials (e.g. twisted bilayers) and slab geometries.
 """
 
+import warnings
+
 import jax
 import jax.numpy as jnp
 from . import geometry as geo
+from . import lattice
 from . import sofk
-
-
-def gen_positive_gpoints(recvec, g_max):
-    """Generate reciprocal G-vectors in the positive half-space for slab Ewald.
-
-    Builds a set of G-vectors with non-negative indices (half-space) to
-    avoid double-counting in the reciprocal sum.
-
-    Args:
-        recvec (array): Reciprocal lattice vectors (rows), shape (ndim, ndim).
-        g_max (int): Maximum |G| index per dimension.
-
-    Returns:
-        array: G-vectors in Cartesian coordinates, shape (nvec, ndim).
-    """
-    n_d = recvec.shape[0]  # number of spatial dimension
-    zero = jnp.asarray([0])
-    half = jnp.arange(1, g_max + 1)
-    full = jnp.arange(-g_max, g_max + 1)
-    gpts_list = [
-        jnp.meshgrid(*([zero] * ii + [half] + [full] * (n_d - ii - 1)), indexing="ij")
-        for ii in range(n_d)
-    ]
-    gpts = jnp.concatenate(
-        [jnp.stack(g, axis=-1).reshape(-1, n_d) for g in gpts_list], axis=0
-    )
-    gpoints = gpts @ recvec
-    return gpoints
 
 
 def calc_gweight(gpoints, cellvolume, alpha):
@@ -98,7 +73,7 @@ class EwaldSumSlab:
         n_down= None,
         attractive=False,
         n_lat=1,
-        g_max=200,
+        rckc=30.0,
         g_threshold=1e-12,
         alpha=None,
         disp_fn_mode='auto',
@@ -115,11 +90,14 @@ class EwaldSumSlab:
             attractive (bool): If True, interlayer interaction is attractive
                 (opposite charges). Default False (repulsive).
             n_lat (int): Number of real-space lattice shells. Default 1.
-            g_max (int): Maximum G-index for reciprocal sum. Default 200.
+            rckc (float): Product of real- and reciprocal-space cutoffs, as in
+                ewald.make_ewald; the reciprocal sum uses all half-space G with
+                |G| < rckc / r_WS (r_WS: inscribed radius of the Wigner-Seitz cell).
+                Default 30.0.
             g_threshold (float): Drop G-points with weight below this. Default 1e-12.
             alpha (float, optional): Ewald parameter; if None, guessed from cell. Default None.
             disp_fn_mode (str): Passed to gen_pbc_disp_fn ("auto", "diagonal", etc.). Default "auto".
-            gpoints (array, optional): Precomputed G-vectors; if None, built from g_max. Default None.
+            gpoints (array, optional): Precomputed G-vectors; if None, built from rckc. Default None.
 
         Raises:
             ValueError: If hz < 0.
@@ -143,7 +121,7 @@ class EwaldSumSlab:
         # g points to be used in reciprocal sum
         if gpoints is None:
             self.gpoints, self.gweight, self.gweight_interlayer = self._prepare_gpoints(
-                g_max, g_threshold
+                rckc, g_threshold
             )
         else:
             self.gpoints = gpoints
@@ -172,17 +150,24 @@ class EwaldSumSlab:
         simg_const = jnp.sum(jax.lax.erfc(self.alpha * lat_norm) / lat_norm)
         return lattice_displacements, simg_const
 
-    def _prepare_gpoints(self, g_max, g_threshold):
+    def _prepare_gpoints(self, rckc, g_threshold):
         """Build G-points and weights, filtering by g_threshold (internal use).
 
+        Uses the same reciprocal-space cutoff as ewald.make_ewald: all G != 0 with
+        |G| < kc, kc = rckc / r_WS, keeping one of each +-G pair (the weights below
+        already count both).
+
         Args:
-            g_max (int): Maximum G-index for reciprocal sum.
+            rckc (float): Product of real- and reciprocal-space cutoffs.
             g_threshold (float): Drop G-points with weight below this.
 
         Returns:
             tuple: (gpoints, gweight, gweight_interlayer).
         """
-        raw_gpoints = gen_positive_gpoints(self.recvec, g_max)
+        _, kc = lattice.compute_cutoffs(self.latvec, rckc)
+        kc = self._grow_cutoff_if_too_small(kc, g_threshold)
+        raw_gpoints = geo.get_ksphere(self.recvec, kc, positive=True)
+        raw_gpoints = raw_gpoints[jnp.linalg.norm(raw_gpoints, axis=-1) > 0]  # drop G = 0
         raw_gweight = calc_gweight(raw_gpoints, self.cellvolume, self.alpha)
         raw_gweight_interlayer = calc_gweight_interlayer(
             raw_gpoints, self.cellvolume, self.alpha, self.hz
@@ -194,6 +179,37 @@ class EwaldSumSlab:
         gweight = raw_gweight[selected_gidx]
         gweight_interlayer = raw_gweight_interlayer[selected_gidx]
         return gpoints, gweight, gweight_interlayer
+
+    def _edge_weight(self, kc):
+        """Largest G-weight (intra- or interlayer) at |G| = kc. Both depend only on |G|.
+
+        A NaN interlayer weight (exp overflow at large |G| * hz) is treated as 0;
+        the true value there is far below any threshold.
+        """
+        g_edge = (kc * self.recvec[0] / jnp.linalg.norm(self.recvec[0]))[None, :]
+        w = jnp.array([calc_gweight(g_edge, self.cellvolume, self.alpha)[0],
+                       calc_gweight_interlayer(g_edge, self.cellvolume, self.alpha, self.hz)[0]])
+        return float(jnp.nanmax(jnp.nan_to_num(w, nan=0.0)))
+
+    def _grow_cutoff_if_too_small(self, kc, g_threshold):
+        """Enlarge kc until G-points at |G| = kc have weight <= g_threshold.
+
+        kc from rckc / r_WS can be too small when alpha is large compared with kc
+        (e.g. a sheared basis, whose shortest height makes the default alpha large,
+        or a user-supplied alpha). Without enlarging, the reciprocal sum would be
+        truncated. Warns when kc is enlarged.
+        """
+        kc0 = kc
+        while self._edge_weight(kc) > g_threshold:
+            kc = kc * 1.25
+        if kc > kc0:
+            warnings.warn(
+                f"reciprocal cutoff enlarged from kc={float(kc0):.3g} to kc={float(kc):.3g} "
+                f"so that G-points above g_threshold are kept (alpha={float(self.alpha):.3g}); "
+                f"increase rckc or lower alpha to avoid this",
+                UserWarning,
+            )
+        return kc
 
     def const_part(self, charge):
         """Constant (self + k=0) contribution for the slab Ewald sum.
