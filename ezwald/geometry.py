@@ -8,6 +8,7 @@ and k-space sampling. Used by the Ewald and lattice modules.
 from typing import Sequence
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 
 ##### Basic Lattice Utilities #####
@@ -111,7 +112,8 @@ def calc_rwsc(latvec, nx: int = 3):
     """Calculate the inscribing radius of the Wigner-Seitz cell.
 
     Uses a (2*nx+1)^ndim grid of lattice points and returns half the
-    minimum distance to a neighbor (inscribing radius).
+    minimum distance to a neighbor (inscribing radius). 2D cells are
+    basis-reduced first, so this is not jit-safe.
 
     Args:
         latvec (array): Lattice vectors (rows), shape (ndim, ndim).
@@ -120,10 +122,89 @@ def calc_rwsc(latvec, nx: int = 3):
     Returns:
         float: Inscribing radius (half of minimum image distance).
     """
+    latvec = reduce_basis(latvec)[0]
     mesh = (2*nx+1,)*len(latvec)
     pos = gen_lattice(latvec, mesh)
     rmin = jnp.linalg.norm(pos, axis=-1)[1:].min()
     return rmin/2
+
+
+def reduce_basis(latvec):
+    """Lagrange-Gauss reduction of a 2D basis. Not jit-safe.
+
+    Args:
+        latvec (array): Lattice vectors (rows), shape (ndim, ndim).
+
+    Returns:
+        tuple: (reduced, U) with reduced = U @ latvec, U integer and |det U| = 1;
+            the rows of reduced are the two shortest lattice vectors. For
+            ndim != 2, (latvec, identity).
+    """
+    if len(latvec) != 2:
+        return latvec, np.eye(len(latvec), dtype=int)
+    vecs = np.asarray(latvec, dtype=float)
+    U = np.eye(2, dtype=int)
+    while True:
+        a, b = U @ vecs
+        U[1] -= int(np.rint(a @ b / (a @ a))) * U[0]
+        b = U[1] @ vecs
+        # tolerance keeps ties (square, hexagonal) from swapping forever
+        if b @ b >= (a @ a) * (1 - 1e-12):
+            return U @ vecs, U
+        U = U[::-1].copy()
+
+
+def min_height(latvec) -> float:
+    """Smallest height of the reduced 2D cell. Not jit-safe.
+
+    Args:
+        latvec (array): Lattice vectors (rows), shape (2, 2).
+
+    Returns:
+        float: Cell area divided by the longest reduced lattice vector.
+    """
+    reduced = reduce_basis(latvec)[0]
+    longest = np.linalg.norm(reduced, axis=-1).max()
+    return float(abs(np.linalg.det(reduced)) / longest)
+
+
+def shear_stretch(max_rotation: float) -> float:
+    """Largest stretch of a simple shear that rotates by max_rotation.
+
+    Args:
+        max_rotation (float): Rotation angle in degrees.
+
+    Returns:
+        float: s = sqrt(1 + t^2/4) + t/2 with t = tan(max_rotation).
+    """
+    t = np.tan(np.radians(max_rotation))
+    return float(np.sqrt(1 + t**2/4) + t/2)
+
+
+def stretch_rotation(s: float) -> float:
+    """Inverse of shear_stretch.
+
+    Args:
+        s (float): Stretch factor.
+
+    Returns:
+        float: Rotation angle in degrees, arctan(s - 1/s).
+    """
+    return float(np.degrees(np.arctan(s - 1/s)))
+
+
+def cell_stretch(cell0, cell):
+    """Extreme stretch factors of the deformation taking cell0 to cell.
+
+    Args:
+        cell0 (array): Reference lattice vectors (rows), shape (ndim, ndim).
+        cell (array): Deformed lattice vectors (rows), shape (ndim, ndim).
+
+    Returns:
+        tuple: (smin, smax), singular values of inv(cell0) @ cell.
+    """
+    s = jnp.linalg.svd(jnp.linalg.solve(cell0, cell), compute_uv=False)
+    return s[-1], s[0]
 
 
 def guess_kmesh(recvec, kcut: float) -> Sequence[int]:
