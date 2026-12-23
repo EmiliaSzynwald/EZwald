@@ -9,9 +9,37 @@ import warnings
 
 import jax
 import jax.numpy as jnp
+from jax.scipy.special import log_ndtr
+from . import ewald
 from . import geometry as geo
 from . import lattice
 from . import sofk
+
+
+def cutoffs(axes, *, vg_threshold=None, rckc=None, max_rotation=0.0, hz=None):
+    """Cutoffs for the slab sum: the intralayer rule of ewald.cutoffs.
+
+    The interlayer weight never exceeds the intralayer one, so hz does not
+    change the cutoffs.
+
+    Args:
+        axes (array): In-plane lattice vectors (rows), shape (2, 2).
+        vg_threshold (float): See ewald.cutoffs. Default None.
+        rckc (float): See ewald.cutoffs. Default None.
+        max_rotation (float): See ewald.cutoffs. Default 0.
+        hz (float): Interlayer separation (required, non-negative).
+
+    Returns:
+        tuple: (rc, kc, alpha) as Python floats.
+
+    Raises:
+        ValueError: If hz is None or negative.
+    """
+    if hz is None or hz < 0:
+        raise ValueError("hz must be given and non-negative")
+    return ewald.cutoffs(
+        axes, vg_threshold=vg_threshold, rckc=rckc, max_rotation=max_rotation
+    )
 
 
 def calc_gweight(gpoints, cellvolume, alpha):
@@ -55,7 +83,12 @@ def calc_gweight_interlayer(gpoints, cellvolume, alpha, hz):
             * jnp.pi
             / (cellvolume * gnorm)
             * (
-                jax.lax.exp(gnorm * hz) * jax.lax.erfc(gnorm / (2 * alpha) + hz * alpha)
+                # exp(g*hz) * erfc(x1) in log space: stays finite at large g*hz
+                jax.lax.exp(
+                    gnorm * hz
+                    + jnp.log(2.0)
+                    + log_ndtr(-jnp.sqrt(2.0) * (gnorm / (2 * alpha) + hz * alpha))
+                )
                 + jax.lax.exp(-gnorm * hz)
                 * jax.lax.erfc(gnorm / (2 * alpha) - hz * alpha)
             )

@@ -5,6 +5,8 @@ into real-space (short-range), reciprocal-space (long-range), and constant
 (self + background) terms. 
 """
 
+import math
+
 import jax.numpy as jnp
 from jax.scipy.special import erfc
 from ezwald import lattice, sofk, geometry as geo
@@ -43,6 +45,57 @@ def alpha(rc, kc):
     float: Splitting parameter alpha = sqrt(kc / (2*rc)).
   """
   return jnp.sqrt(kc/(2*rc))
+
+
+def cutoffs(axes, *, vg_threshold=None, rckc=None, max_rotation=0.0):
+  """Real- and reciprocal-space cutoffs and splitting parameter. Not jit-safe.
+
+  Args:
+    axes (array): Lattice vectors in row-major form, shape (2, 2).
+    vg_threshold (float): Pair and G-point weights at the cutoffs. Default
+        None, meaning 1e-12 if rckc is also None.
+    rckc (float): Product rc * kc; excludes vg_threshold. Default None.
+    max_rotation (float): Largest simple-shear rotation (degrees) the cutoffs
+        must cover. Default 0.
+
+  Returns:
+    tuple: (rc, kc, alpha) as Python floats.
+  """
+  if rckc is not None and vg_threshold is not None:
+    raise ValueError("give at most one of vg_threshold and rckc")
+  # |d| < min_height/2 keeps the wrapped image the only one inside rc
+  rc = geo.min_height(axes) / (2*geo.shear_stretch(max_rotation))
+  if rckc is not None:
+    kc = rckc/rc
+    return rc, kc, float(alpha(rc, kc))
+  vg = 1e-12 if vg_threshold is None else vg_threshold
+  if not 0 < vg*rc < 1:  # otherwise erfc(alpha*rc)/rc = vg has no solution
+    raise ValueError(f"vg_threshold must be between 0 and 1/rc = {1/rc:.3g}, got {vg}")
+  area = float(abs(jnp.linalg.det(jnp.asarray(axes))))
+
+  def solve(weight, lo, hi):  # weight decreases; bisect weight(x) = vg in log x
+    for _ in range(100):
+      mid = math.sqrt(lo*hi)
+      lo, hi = (mid, hi) if weight(mid) > vg else (lo, mid)
+    return math.sqrt(lo*hi)
+
+  a = solve(lambda x: math.erfc(x*rc)/rc, 1e-12/rc, 1e3/rc)
+  kc = solve(lambda g: 2*math.pi*math.erfc(g/(2*a))/(area*g), 1e-30*a, 1e3*a)
+  return rc, kc, a
+
+
+def gweight_2d(gnorm, area, alpha):
+  """2D reciprocal-space weight per half-space G (both +-G counted).
+
+  Args:
+    gnorm (array): Reciprocal vector magnitudes (nonzero).
+    area (float): Cell area.
+    alpha (float): Ewald splitting parameter.
+
+  Returns:
+    array: 2*pi*erfc(gnorm/(2*alpha)) / (area*gnorm), same shape as gnorm.
+  """
+  return 2*jnp.pi*erfc(gnorm/(2*alpha))/(area*gnorm)
 
 
 class Ewald:
