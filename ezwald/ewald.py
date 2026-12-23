@@ -99,6 +99,58 @@ def gweight_2d(gnorm, area, alpha):
   return 2*jnp.pi*erfc(gnorm/(2*alpha))/(area*gnorm)
 
 
+def real_space(cell, pos_a, q_a, pos_b, q_b, lat, alpha, hz=0.0, same=True):
+  """Real-space sum with one image per pair. Jit-safe.
+
+  Args:
+    cell (array): Lattice vectors (rows), shape (2, 2).
+    pos_a (array): First set of positions, shape (na, 2).
+    q_a (array): First set of charges, shape (na,).
+    pos_b (array): Second set of positions, shape (nb, 2).
+    q_b (array): Second set of charges, shape (nb,).
+    lat (Lattice): Frozen lattice that covers cell.
+    alpha (float): Ewald splitting parameter.
+    hz (float): Out-of-plane distance between the two sets. Default 0.
+    same (bool): Whether both sets are the same particles; if so, skip i == j
+        and count each pair once. Default True.
+
+  Returns:
+    float: Real-space energy.
+  """
+  basis = lat.basis(cell)
+  inv_basis = jnp.linalg.inv(basis)
+  frac = (pos_a @ inv_basis)[:, None] - (pos_b @ inv_basis)[None, :]
+  disp = (frac - jnp.rint(frac)) @ basis
+  d2 = jnp.sum(disp**2, axis=-1)
+  mask = d2 < lat.rc**2
+  if same:
+    mask = mask & ~jnp.eye(len(pos_a), dtype=bool)
+  r = jnp.sqrt(jnp.where(mask, d2 + hz**2, 1.0))  # 1.0 keeps masked gradients finite
+  esr = q_a @ jnp.where(mask, erfc(alpha*r)/r, 0.0) @ q_b
+  return 0.5*esr if same else esr
+
+
+def energy(cell, pos, charge, lat, alpha):
+  """Total Coulomb energy of a 2D cell. Jit-safe, differentiable in cell and pos.
+
+  Args:
+    cell (array): Lattice vectors (rows), shape (2, 2).
+    pos (array): Particle positions, shape (npart, 2).
+    charge (array): Particle charges, shape (npart,).
+    lat (Lattice): Frozen lattice that covers cell.
+    alpha (float): Ewald splitting parameter.
+
+  Returns:
+    float: Total Ewald Coulomb energy.
+  """
+  area = geo.calc_volume(cell)
+  kvecs = lat.kvecs(cell)
+  vk = lat.gmask * gweight_2d(jnp.linalg.norm(kvecs, axis=-1), area, alpha)
+  elr = vk @ sofk.structure_factor(kvecs, pos, charge)
+  esr = real_space(cell, pos, charge, pos, charge, lat, alpha)
+  return Ewald(alpha, 2, area).constant(charge) + esr + elr
+
+
 class Ewald:
   """Ewald summation for Coulomb energy in a periodic cell.
 

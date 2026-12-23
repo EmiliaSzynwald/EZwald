@@ -96,6 +96,50 @@ def calc_gweight_interlayer(gpoints, cellvolume, alpha, hz):
     return gweight
 
 
+def energy(cell, pos, charge, lat, alpha, hz, n_up):
+    """Total Coulomb energy of a bilayer. Jit-safe, differentiable in cell and pos.
+
+    Args:
+        cell (array): In-plane lattice vectors (rows), shape (2, 2).
+        pos (array): Positions (first n_up = top, rest = bottom), shape (npart, 2).
+        charge (array): Charges in the same order, shape (npart,).
+        lat (Lattice): Frozen lattice that covers cell.
+        alpha (float): Ewald splitting parameter.
+        hz (float): Interlayer separation (non-negative).
+        n_up (int): Number of particles in the top layer (static).
+
+    Returns:
+        float: Total slab Ewald Coulomb energy.
+    """
+    area = geo.calc_volume(cell)
+    q_t, q_b = charge[:n_up], charge[n_up:]
+    pos_t, pos_b = pos[:n_up], pos[n_up:]
+    # self and k=0 terms
+    ew = ewald.Ewald(alpha, 2, area)
+    e_const = ew.constant(q_t) + ew.constant(q_b)
+    e_const -= (
+        2 * jnp.exp(-((alpha * hz) ** 2)) * jnp.sqrt(jnp.pi) / (area * alpha)
+        - 2 * jnp.pi * hz * jax.lax.erfc(alpha * hz) / area
+    ) * (jnp.sum(q_t) * jnp.sum(q_b))
+    # real space
+    e_real = (
+        ewald.real_space(cell, pos_t, q_t, pos_t, q_t, lat, alpha)
+        + ewald.real_space(cell, pos_b, q_b, pos_b, q_b, lat, alpha)
+        + ewald.real_space(cell, pos_t, q_t, pos_b, q_b, lat, alpha, hz=hz, same=False)
+    )
+    # reciprocal space; each layer's phases are evaluated once
+    kvecs = lat.kvecs(cell)
+    rhok_t = sofk.calc_eikr(kvecs, pos_t) @ q_t
+    rhok_b = sofk.calc_eikr(kvecs, pos_b) @ q_b
+    sk_intra = (rhok_t * rhok_t.conj() + rhok_b * rhok_b.conj()).real
+    sk_inter = (rhok_t * rhok_b.conj()).real
+    gweight = lat.gmask * calc_gweight(kvecs, area, alpha)
+    gweight_interlayer = lat.gmask * calc_gweight_interlayer(kvecs, area, alpha, hz)
+    # factor 2: no double counting for interlayer
+    e_recip = gweight @ sk_intra + 2 * gweight_interlayer @ sk_inter
+    return e_const + e_real + e_recip
+
+
 class EwaldSumSlab:
     """Quasi-2D Ewald summation for bilayer (slab) Coulomb interaction. """
     def __init__(
