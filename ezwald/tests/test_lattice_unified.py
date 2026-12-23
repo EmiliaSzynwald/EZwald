@@ -103,6 +103,18 @@ def test_stack_lattices_pads_with_mask():
     assert np.array_equal(st.gidx[0][st.gmask[0]], l1.gidx) and np.array_equal(st.gidx[1][st.gmask[1]], l2.gidx)
 
 
+def test_stack_lattices_with_empty_gidx():
+    empty = lattice.make_lattice(SQ, 0.5, 1.0); full = lattice.make_lattice(SQ, 0.5, 10.0)
+    assert len(empty.gidx) == 0 and len(full.gidx) > 0
+    pos, q = jnp.array([[0.0, 0.0], [0.3, 0.4]]), jnp.ones(2)
+    energy = jax.value_and_grad(lambda c, lat: ewald.energy(c, pos, q, lat, 3.0))
+    e, g = jax.vmap(energy, in_axes=(None, 0))(SQ, lattice.stack_lattices([empty, full]))
+    for i, lat in enumerate([empty, full]):
+        e1, g1 = energy(SQ, lat)
+        np.testing.assert_allclose(e[i], e1, rtol=1e-12)
+        np.testing.assert_allclose(g[i], g1, atol=1e-12)
+
+
 def test_covered_cell_keeps_every_g():
     cell0 = jnp.array([[1.0, 0.0], [5.0, 1.0]])             # skewed basis of a square lattice
     rc, kc, _ = ewald.cutoffs(cell0, max_rotation=30.0)

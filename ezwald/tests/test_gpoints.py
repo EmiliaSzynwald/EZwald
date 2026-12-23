@@ -30,6 +30,13 @@ def test_get_ksphere_positive_oblique(latvec):
     assert half & neg == set()         # and only once
 
 
+def test_get_ksphere_positive_3d():
+    full = _as_set(geo.get_ksphere(jnp.eye(3), 3.0)) - {(0.0, 0.0, 0.0)}
+    half = _as_set(geo.get_ksphere(jnp.eye(3), 3.0, positive=True)) - {(0.0, 0.0, 0.0)}
+    neg = {tuple(np.round(-np.array(k), 9)) for k in half}
+    assert half | neg == full and half & neg == set()
+
+
 def test_get_ksphere_default_unchanged():
     raxes = geo.calc_recvec(jnp.asarray(OBLIQUE[1]))
     assert geo.get_ksphere(raxes, 25.0).shape == geo.get_ksphere(raxes, 25.0, positive=False).shape

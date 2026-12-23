@@ -86,14 +86,14 @@ def stack_lattices(lats):
     lats (Sequence[Lattice]): Lattices, possibly with different numbers of G.
 
   Returns:
-    Lattice: gidx padded by repeating row 0, with gmask False on the padding.
+    Lattice: gidx padded with (1, 1), with gmask False on the padding.
   """
   ng = max(len(lat.gidx) for lat in lats)
   padded = []
   for lat in lats:
     npad = ng - len(lat.gidx)
     padded.append(lat._replace(
-        gidx=jnp.concatenate([lat.gidx, jnp.repeat(lat.gidx[:1], npad, axis=0)]),
+        gidx=jnp.concatenate([lat.gidx, jnp.ones((npad, 2), dtype=lat.gidx.dtype)]),
         gmask=jnp.concatenate([lat.gmask, jnp.zeros(npad, dtype=bool)])))
   return jax.tree_util.tree_map(lambda *x: jnp.stack(x), *padded)
 

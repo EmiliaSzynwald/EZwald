@@ -72,7 +72,7 @@ def gen_indices(ticks, positive: bool = False):
     if positive:
         sel = idx[:, 0] >= 0
         for l in range(1, ndim):
-            sel = sel & ~((idx[:, l-1]==0) & (idx[:, l] < 0))
+            sel = sel & ~(jnp.all(idx[:, :l] == 0, axis=1) & (idx[:, l] < 0))
         idx = idx[sel]
     return idx
 
