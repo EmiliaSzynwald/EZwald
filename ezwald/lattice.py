@@ -5,25 +5,97 @@ from cell axes and cutoffs, used by the Ewald module to perform
 the real- and reciprocal-space sums.
 """
 
+from typing import NamedTuple
+
+import jax
 import jax.numpy as jnp
 from ezwald import geometry as geo
 
 
-def make_lattice(axes, rckc):
-  """Create crystal lattice in direct and reciprocal spaces.
+class Lattice(NamedTuple):
+  """Frozen reciprocal-space index set of a 2D cell; a jax pytree.
+
+  Attributes:
+    cell0 (array): Reference lattice vectors (rows), shape (2, 2).
+    U (array): Integer basis reduction of cell0, shape (2, 2).
+    gidx (array): Half-space Miller indices (excluding 0), shape (ng, 2).
+    gmask (array): False on padding rows of gidx, shape (ng,).
+    rc (float): Real-space cutoff.
+    kc (float): Reciprocal-space cutoff magnitude.
+    s (float): Largest stretch relative to cell0 that the sums cover.
+  """
+  cell0: jax.Array
+  U: jax.Array
+  gidx: jax.Array
+  gmask: jax.Array
+  rc: jax.Array
+  kc: jax.Array
+  s: jax.Array
+
+  def kvecs(self, cell):
+    """Reciprocal-space vectors of cell, shape (ng, 2)."""
+    return self.gidx @ geo.calc_recvec(cell)
+
+  def basis(self, cell):
+    """Reduced basis U @ cell, used for wrapping."""
+    return self.U @ cell
+
+  def covers(self, cell):
+    """Whether rc and gidx are still sufficient for cell (jax bool)."""
+    smin, smax = geo.cell_stretch(self.cell0, cell)
+    smax_allowed = self.s*(1 + 1e-9)  # round-off of rigid rotations
+    return (smax <= smax_allowed) & (smin >= 1/smax_allowed)
+
+
+def make_lattice(axes, rc, kc, max_rotation=0.0):
+  """Freeze the reciprocal-space indices of a 2D cell. Not jit-safe.
 
   Args:
-    axes (array): Lattice vectors in row-major form, shape (ndim, ndim).
-    rckc (float): Product of real-space and reciprocal-space cutoffs.
+    axes (array): Lattice vectors in row-major form, shape (2, 2).
+    rc (float): Real-space cutoff.
+    kc (float): Reciprocal-space cutoff magnitude.
+    max_rotation (float): Largest simple-shear rotation (degrees) the index set
+        must cover. Default 0.
 
   Returns:
-    tuple: (rvecs, kvecs). Direct-space lattice displacement vectors;
-        reciprocal-space vectors (excluding k=0).
+    Lattice: geometry data for the energy functions.
+
+  Raises:
+    ValueError: If rc exceeds min_height(axes)/(2*s), s = shear_stretch(max_rotation).
   """
-  rc, kc = compute_cutoffs(axes, rckc)
-  latidx = lattice_indices(axes, rc, kc)
-  rvecs, kvecs = transform_lattice(latidx, axes)
-  return rvecs, kvecs
+  cell0 = jnp.asarray(axes, dtype=float)
+  U = geo.reduce_basis(cell0)[1]
+  s = geo.shear_stretch(max_rotation)
+  rmax = geo.min_height(axes) / (2*s)
+  if rc > rmax*(1 + 1e-12):
+    raise ValueError(
+        f"rc={rc:.6g} exceeds {rmax:.6g}, the largest cutoff for max_rotation="
+        f"{max_rotation:g}; compute the cutoffs with the same max_rotation")
+  raxes = geo.calc_recvec(cell0)
+  kvecs = geo.get_ksphere(raxes, s*kc, positive=True)
+  gidx = geo.get_nvecs(raxes, kvecs)
+  gidx = gidx[jnp.any(gidx != 0, axis=1)]
+  return Lattice(cell0, jnp.asarray(U), gidx, jnp.ones(len(gidx), dtype=bool),
+                 jnp.asarray(rc), jnp.asarray(kc), jnp.asarray(s))
+
+
+def stack_lattices(lats):
+  """Stack lattices along a leading restart axis.
+
+  Args:
+    lats (Sequence[Lattice]): Lattices, possibly with different numbers of G.
+
+  Returns:
+    Lattice: gidx padded with (1, 1), with gmask False on the padding.
+  """
+  ng = max(len(lat.gidx) for lat in lats)
+  padded = []
+  for lat in lats:
+    npad = ng - len(lat.gidx)
+    padded.append(lat._replace(
+        gidx=jnp.concatenate([lat.gidx, jnp.ones((npad, 2), dtype=lat.gidx.dtype)]),
+        gmask=jnp.concatenate([lat.gmask, jnp.zeros(npad, dtype=bool)])))
+  return jax.tree_util.tree_map(lambda *x: jnp.stack(x), *padded)
 
 def compute_cutoffs(axes, rckc):
   """Compute periodic image cutoffs from rckc and cell.

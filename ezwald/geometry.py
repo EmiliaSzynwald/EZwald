@@ -8,6 +8,7 @@ and k-space sampling. Used by the Ewald and lattice modules.
 from typing import Sequence
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 
 ##### Basic Lattice Utilities #####
@@ -71,7 +72,7 @@ def gen_indices(ticks, positive: bool = False):
     if positive:
         sel = idx[:, 0] >= 0
         for l in range(1, ndim):
-            sel = sel & ~((idx[:, l-1]==0) & (idx[:, l] < 0))
+            sel = sel & ~(jnp.all(idx[:, :l] == 0, axis=1) & (idx[:, l] < 0))
         idx = idx[sel]
     return idx
 
@@ -111,7 +112,8 @@ def calc_rwsc(latvec, nx: int = 3):
     """Calculate the inscribing radius of the Wigner-Seitz cell.
 
     Uses a (2*nx+1)^ndim grid of lattice points and returns half the
-    minimum distance to a neighbor (inscribing radius).
+    minimum distance to a neighbor (inscribing radius). 2D cells are
+    basis-reduced first, so this is not jit-safe.
 
     Args:
         latvec (array): Lattice vectors (rows), shape (ndim, ndim).
@@ -120,29 +122,110 @@ def calc_rwsc(latvec, nx: int = 3):
     Returns:
         float: Inscribing radius (half of minimum image distance).
     """
+    latvec = reduce_basis(latvec)[0]
     mesh = (2*nx+1,)*len(latvec)
     pos = gen_lattice(latvec, mesh)
     rmin = jnp.linalg.norm(pos, axis=-1)[1:].min()
     return rmin/2
 
 
+def reduce_basis(latvec):
+    """Lagrange-Gauss reduction of a 2D basis. Not jit-safe.
+
+    Args:
+        latvec (array): Lattice vectors (rows), shape (ndim, ndim).
+
+    Returns:
+        tuple: (reduced, U) with reduced = U @ latvec, U integer and |det U| = 1;
+            the rows of reduced are the two shortest lattice vectors. For
+            ndim != 2, (latvec, identity).
+    """
+    if len(latvec) != 2:
+        return latvec, np.eye(len(latvec), dtype=int)
+    vecs = np.asarray(latvec, dtype=float)
+    U = np.eye(2, dtype=int)
+    while True:
+        a, b = U @ vecs
+        U[1] -= int(np.rint(a @ b / (a @ a))) * U[0]
+        b = U[1] @ vecs
+        # tolerance keeps ties (square, hexagonal) from swapping forever
+        if b @ b >= (a @ a) * (1 - 1e-12):
+            return U @ vecs, U
+        U = U[::-1].copy()
+
+
+def min_height(latvec) -> float:
+    """Smallest height of the reduced 2D cell. Not jit-safe.
+
+    Args:
+        latvec (array): Lattice vectors (rows), shape (2, 2).
+
+    Returns:
+        float: Cell area divided by the longest reduced lattice vector.
+    """
+    reduced = reduce_basis(latvec)[0]
+    longest = np.linalg.norm(reduced, axis=-1).max()
+    return float(abs(np.linalg.det(reduced)) / longest)
+
+
+def shear_stretch(max_rotation: float) -> float:
+    """Largest stretch of a simple shear that rotates by max_rotation.
+
+    Args:
+        max_rotation (float): Rotation angle in degrees.
+
+    Returns:
+        float: s = sqrt(1 + t^2/4) + t/2 with t = tan(max_rotation).
+    """
+    t = np.tan(np.radians(max_rotation))
+    return float(np.sqrt(1 + t**2/4) + t/2)
+
+
+def stretch_rotation(s: float) -> float:
+    """Inverse of shear_stretch.
+
+    Args:
+        s (float): Stretch factor.
+
+    Returns:
+        float: Rotation angle in degrees, arctan(s - 1/s).
+    """
+    return float(np.degrees(np.arctan(s - 1/s)))
+
+
+def cell_stretch(cell0, cell):
+    """Extreme stretch factors of the deformation taking cell0 to cell.
+
+    Args:
+        cell0 (array): Reference lattice vectors (rows), shape (ndim, ndim).
+        cell (array): Deformed lattice vectors (rows), shape (ndim, ndim).
+
+    Returns:
+        tuple: (smin, smax), singular values of inv(cell0) @ cell.
+    """
+    s = jnp.linalg.svd(jnp.linalg.solve(cell0, cell), compute_uv=False)
+    return s[-1], s[0]
+
+
 def guess_kmesh(recvec, kcut: float) -> Sequence[int]:
-    """Estimate k-mesh size so that the first shell reaches kcut.
+    """Estimate a k-mesh that contains every k = n @ recvec with |k| < kcut.
+
+    For |k| < kcut the Miller index along axis i obeys |n_i| <= kcut * |a_i| / (2 pi),
+    where a_i are the real-space lattice vectors dual to recvec. This holds for any
+    cell shape (skewed or elongated).
 
     Args:
         recvec (array): Reciprocal lattice vectors, shape (ndim, ndim).
         kcut (float): Desired reciprocal-space cutoff magnitude.
 
     Returns:
-        tuple: Suggested mesh (2*nmax,) per dimension.
+        tuple: Mesh (2*nmax_i + 2,) per dimension; with FFT-style ticks this
+            spans indices -nmax_i-1 .. nmax_i.
     """
-    ndim = len(recvec)
-    # first shell of neighbors in reciprocal space
-    kpts = gen_kvecs(recvec, (3,) * ndim)
-    # determine maximum number of shells needed to reach kcut
-    kmags = jnp.linalg.norm(kpts[1:], axis=-1)
-    nmax = jnp.ceil(kcut / kmags).astype(int).max()
-    kmesh = (2 * nmax,) * ndim
+    latvec = 2 * jnp.pi * jnp.linalg.inv(recvec).T
+    amags = jnp.linalg.norm(latvec, axis=-1)
+    nmax = jnp.ceil(kcut * amags / (2 * jnp.pi)).astype(int)
+    kmesh = tuple(int(2 * n + 2) for n in nmax)
     return kmesh
 
 
@@ -299,7 +382,7 @@ def pos_in_axes(axes, pos, ztol=1e-10):
     return pos0
 
 
-def get_ksphere(raxes, kc, margin=0.2, twist=None):
+def get_ksphere(raxes, kc, margin=0.2, twist=None, positive: bool = False):
     """Generate a set of k-vectors within a sphere of radius kc (+ optional twist).
 
     Args:
@@ -308,6 +391,9 @@ def get_ksphere(raxes, kc, margin=0.2, twist=None):
         margin (float): Internal mesh uses (1+margin)*kc to ensure coverage. Default 0.2.
         twist (array, optional): Twist vector in fractional reciprocal coordinates,
             shape (ndim,); added to all k. Default None (no twist).
+        positive (bool): If True, keep only one of each +-k pair (the half-space
+            selected by gen_indices), e.g. for sums whose terms are equal at k
+            and -k. Default False (full sphere).
 
     Returns:
         array: k-vectors satisfying |k| < kc, shape (nvec, ndim).
@@ -317,7 +403,7 @@ def get_ksphere(raxes, kc, margin=0.2, twist=None):
     qvec = jnp.zeros(ndim)
     if twist is not None:
         qvec = jnp.dot(twist, raxes)
-    kvecs = gen_lattice(raxes, kmesh, kspace=True) + qvec
+    kvecs = gen_lattice(raxes, kmesh, kspace=True, positive=positive) + qvec
     kmags = jnp.linalg.norm(kvecs, axis=-1)
     ksel = kmags < kc
     return kvecs[ksel]
