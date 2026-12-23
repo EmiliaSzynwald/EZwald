@@ -23,8 +23,16 @@ def make_ewald(axes, rckc=30.0):
 
   Returns:
     tuple: (ew, rvecs, kvecs). Ewald instance; real-space lattice displacement
-        vectors; reciprocal-space vectors (excluding k=0).
+        vectors; reciprocal-space vectors (excluding k=0). In 2D, rvecs assume
+        positions inside the cell; energy() has no such limit.
   """
+  if len(axes) == 2:
+    rc, kc, a = cutoffs(axes, rckc=rckc)
+    # Ewald.sum does not wrap: in-cell positions are up to one diagonal apart
+    diag = max(jnp.linalg.norm(axes[0] + axes[1]), jnp.linalg.norm(axes[0] - axes[1]))
+    rvecs = geo.get_ksphere(axes, rc + diag)
+    kvecs = geo.get_ksphere(geo.calc_recvec(axes), kc)[1:]
+    return Ewald(a, 2, geo.calc_volume(axes)), rvecs, kvecs
   rc, kc = lattice.compute_cutoffs(axes, rckc)
   latidx = lattice.lattice_indices(axes, rc, kc)
   rvecs, kvecs = lattice.transform_lattice(latidx, axes)

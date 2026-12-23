@@ -1,12 +1,13 @@
 """Tests for the reciprocal-space G-point set used by the bilayer (slab) Ewald sum.
 
-The bilayer G-points are built with the same cutoff rule as ewald.make_ewald:
-every half-space G != 0 with |G| < kc, kc = rckc / r_WS.
+The bilayer G-points follow the same rule as ewald.make_ewald: every half-space
+G != 0 with |G| < kc, kc from ewald.cutoffs.
 """
 
 import numpy as np
 import jax.numpy as jnp
 import pytest
+from jax.scipy.special import erfc
 
 from ezwald import geometry as geo
 
@@ -38,16 +39,47 @@ def test_get_ksphere_default_unchanged():
 from ezwald import bilayer_sum, lattice
 
 
-def _legacy_gpoints(latvec, hz, g_box=40, g_threshold=1e-12):
-    """The old G-point set: a half-space box of indices |n| <= g_box (far larger than needed),
-    then the same weight filter as _prepare_gpoints (which also drops G whose interlayer
-    weight overflows to NaN at large |G| * hz)."""
-    recvec = geo.calc_recvec(jnp.asarray(latvec))
-    g = geo.gen_lattice(recvec, (2 * g_box + 1,) * 2, kspace=True, positive=True)
-    g = g[jnp.linalg.norm(g, axis=-1) > 0]
-    b = bilayer_sum.EwaldSumSlab(latvec, hz, gpoints=g)
-    keep = (b.gweight > g_threshold) | (b.gweight_interlayer > g_threshold)
-    return g[keep]
+def _tight_legacy_energy(cell, pos, n_up, hz, g_box=300, g_threshold=1e-14):
+    """Copy of the original EwaldSumSlab sums (3x3 images, box of G), all charges -1."""
+    cell, pos = jnp.asarray(cell), jnp.asarray(pos)
+    recvec = geo.calc_recvec(cell)
+    area = geo.calc_volume(cell)
+    alpha = 5.0 / jnp.min(2 * jnp.pi / jnp.linalg.norm(recvec, axis=1))
+    disp_fn = geo.gen_pbc_disp_fn(cell)
+    images = geo.gen_lattice(cell, (3, 3))
+    top, bot = pos[:n_up], pos[n_up:]
+    nt, nb = len(top), len(bot)
+    # constant part
+    e = -alpha / jnp.sqrt(jnp.pi) * (nt + nb)
+    e -= jnp.sqrt(jnp.pi) / (area * alpha) * (nt**2 + nb**2)
+    e -= (2 * jnp.exp(-(alpha * hz)**2) * jnp.sqrt(jnp.pi) / (area * alpha)
+          - 2 * jnp.pi * hz * erfc(alpha * hz) / area) * nt * nb
+    # real space
+    rimg = jnp.linalg.norm(images[1:], axis=-1)
+    e += 0.5 * (nt + nb) * jnp.sum(erfc(alpha * rimg) / rimg)  # self image
+    for layer in (top, bot):
+        disp = geo.displace_matrix(layer, layer, disp_fn=disp_fn)
+        r = jnp.linalg.norm(disp + images[:, None, None] + jnp.eye(len(layer))[..., None], axis=-1)
+        e += jnp.sum(jnp.triu(erfc(alpha * r) / r, k=1))
+    disp = geo.displace_matrix(top, bot, disp_fn=disp_fn)
+    r = jnp.sqrt(jnp.sum((disp + images[:, None, None])**2, axis=-1) + hz**2)
+    e += jnp.sum(erfc(alpha * r) / r)
+    # reciprocal space
+    g = geo.gen_lattice(recvec, (2 * g_box + 1,) * 2, positive=True)
+    g = g[jnp.any(g != 0, axis=-1)]
+    gnorm = jnp.linalg.norm(g, axis=-1)
+    wintra = 2 * jnp.pi / (area * gnorm) * erfc(gnorm / (2 * alpha))
+    winter = jnp.pi / (area * gnorm) * (
+        jnp.exp(gnorm * hz) * erfc(gnorm / (2 * alpha) + alpha * hz)
+        + jnp.exp(-gnorm * hz) * erfc(gnorm / (2 * alpha) - alpha * hz))
+    winter = jnp.where(jnp.isfinite(winter), winter, 0.0)  # exp overflow: drop G
+    keep = (wintra > g_threshold) | (winter > g_threshold)
+    g, wintra, winter = g[keep], wintra[keep], winter[keep]
+    rho_t = jnp.exp(1j * (g @ top.T)).sum(axis=1)
+    rho_b = jnp.exp(1j * (g @ bot.T)).sum(axis=1)
+    e += wintra @ (jnp.abs(rho_t)**2 + jnp.abs(rho_b)**2)
+    e += 2 * winter @ (rho_t * rho_b.conj()).real
+    return e
 
 
 def _two_particle(cell):
@@ -85,9 +117,8 @@ def test_energy_matches_legacy_gpoints(name):
         cell, pos, n_up, n_down = _two_particle(cell)
     charge = -jnp.ones(n_up + n_down)
     new = bilayer_sum.EwaldSumSlab(cell, hz)
-    old = bilayer_sum.EwaldSumSlab(cell, hz, gpoints=_legacy_gpoints(cell, hz))
     e_new = float(new.energy(charge, jnp.asarray(pos), np=n_up, nd=n_down))
-    e_old = float(old.energy(charge, jnp.asarray(pos), np=n_up, nd=n_down))
+    e_old = float(_tight_legacy_energy(cell, pos, n_up, hz))
     assert abs(e_new - e_old) <= 1e-10 * abs(e_old)
 
 
@@ -98,12 +129,6 @@ def test_gpoints_inside_cutoff_and_few():
     g = np.linalg.norm(np.asarray(bew.gpoints), axis=-1)
     assert np.all((g > 0) & (g < kc))
     assert len(g) < 2000
-
-
-def test_warns_when_cutoff_too_small():
-    cell = np.eye(2) * 1.4142
-    with pytest.warns(UserWarning, match="rckc"):
-        bilayer_sum.EwaldSumSlab(cell, 0.85, alpha=50.0)
 
 
 # ----- Skewed / long cells: the G-sphere must be complete -----
@@ -135,7 +160,6 @@ def test_energy_matches_legacy_gpoints_skewed(name):
     cell, pos, n_up, n_down = _two_particle(cell)
     charge = -jnp.ones(n_up + n_down)
     new = bilayer_sum.EwaldSumSlab(cell, hz)
-    old = bilayer_sum.EwaldSumSlab(cell, hz, gpoints=_legacy_gpoints(cell, hz, g_box=300))
     e_new = float(new.energy(charge, jnp.asarray(pos), np=n_up, nd=n_down))
-    e_old = float(old.energy(charge, jnp.asarray(pos), np=n_up, nd=n_down))
+    e_old = float(_tight_legacy_energy(cell, pos, n_up, hz))
     assert abs(e_new - e_old) <= 1e-10 * abs(e_old)

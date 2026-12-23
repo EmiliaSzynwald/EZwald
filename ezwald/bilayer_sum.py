@@ -149,36 +149,62 @@ class EwaldSumSlab:
         n_up= None,
         n_down= None,
         attractive=False,
-        n_lat=1,
-        rckc=30.0,
-        g_threshold=1e-12,
-        alpha=None,
+        n_lat=None,
+        rckc=None,
+        *,
+        vg_threshold=None,
         disp_fn_mode='auto',
-        gpoints=None,
+        g_threshold=None,
+        **removed,
     ):
-        """Initialize the slab Ewald class: PBC displacement, lattice displacements, and reciporcal G-points.
+        """Initialize the slab Ewald class: cutoffs, frozen lattice, and reciprocal G-points.
+
+        The cell is fixed. To vary it, see ezwald.relax and bilayer_sum.energy.
+        alpha, gpoints and gweight* are for reading; changing them is not supported.
 
         Args:
-            latvec (array): In-plane lattice vectors (rows), shape (ndim, ndim).
-            hz (float): Interlayer separation (must be positive).
+            latvec (array): In-plane lattice vectors (rows), shape (2, 2).
+            hz (float): Interlayer separation (non-negative).
             n_up (int, optional): Number of particles in top layer; used if charge/pos
                 split differs from half-and-half. Default None (inferred in energy()).
             n_down (int, optional): Number of particles in bottom layer. Default None.
             attractive (bool): If True, interlayer interaction is attractive
                 (opposite charges). Default False (repulsive).
-            n_lat (int): Number of real-space lattice shells. Default 1.
-            rckc (float): Product of real- and reciprocal-space cutoffs, as in
-                ewald.make_ewald; the reciprocal sum uses all half-space G with
-                |G| < rckc / r_WS (r_WS: inscribed radius of the Wigner-Seitz cell).
-                Default 30.0.
-            g_threshold (float): Drop G-points with weight below this. Default 1e-12.
-            alpha (float, optional): Ewald parameter; if None, guessed from cell. Default None.
-            disp_fn_mode (str): Passed to gen_pbc_disp_fn ("auto", "diagonal", etc.). Default "auto".
-            gpoints (array, optional): Precomputed G-vectors; if None, built from rckc. Default None.
+            n_lat (int, optional): Deprecated and ignored.
+            rckc (float, optional): See cutoffs; excludes vg_threshold. Default None.
+            vg_threshold (float, optional): See cutoffs. Default None, meaning 1e-12
+                if rckc is also None.
+            disp_fn_mode (str): Ignored.
+            g_threshold (float, optional): Deprecated alias of vg_threshold.
 
         Raises:
-            ValueError: If hz < 0.
+            ValueError: If hz < 0, or if more than one of rckc, vg_threshold and
+                g_threshold is given.
+            TypeError: If latvec is traced, or alpha or gpoints is given.
         """
+        for name in removed:
+            if name in ("alpha", "gpoints"):
+                raise TypeError(
+                    f"EwaldSumSlab no longer accepts {name}: it follows from the cutoffs. "
+                    "To vary the cell, use ezwald.relax"
+                )
+            raise TypeError(
+                f"EwaldSumSlab.__init__() got an unexpected keyword argument '{name}'"
+            )
+        if n_lat is not None:
+            warnings.warn("n_lat is deprecated and ignored", DeprecationWarning, stacklevel=2)
+        if g_threshold is not None:
+            warnings.warn(
+                "g_threshold is deprecated, use vg_threshold", DeprecationWarning, stacklevel=2
+            )
+            if vg_threshold is not None:
+                raise ValueError("give at most one of vg_threshold and g_threshold")
+            vg_threshold = g_threshold
+        if isinstance(latvec, jax.core.Tracer):
+            raise TypeError(
+                "EwaldSumSlab needs a concrete cell, not a traced one. To vary the cell, "
+                "use ezwald.relax or bilayer_sum.energy"
+            )
         self.latvec = jnp.asarray(latvec)
         if hz < 0:
             raise ValueError("hz must be positive")
@@ -189,212 +215,14 @@ class EwaldSumSlab:
 
         self.recvec = geo.calc_recvec(latvec)
         self.cellvolume = geo.calc_volume(latvec)
-        # determine alpha
-        self.alpha = self._guess_alpha(n_lat) if alpha is None else alpha
-        # minimal image displacement function
-        self.disp_fn = geo.gen_pbc_disp_fn(latvec, mode=disp_fn_mode)
-        # lattice displacement to be added to disp in real space sum
-        self.lattice_displacements, self.simg_const = self._prepare_lattice(n_lat)
-        # g points to be used in reciprocal sum
-        if gpoints is None:
-            self.gpoints, self.gweight, self.gweight_interlayer = self._prepare_gpoints(
-                rckc, g_threshold
-            )
-        else:
-            self.gpoints = gpoints
-            self.gweight = calc_gweight(gpoints, self.cellvolume, self.alpha)
-            self.gweight_interlayer = calc_gweight_interlayer(gpoints, self.cellvolume, self.alpha, self.hz)
-
-    def _guess_alpha(self, n_lat):
-        """Guess Ewald alpha from cell and n_lat (internal use)."""
-        # The smallest height of the cell, from reciprocal vectors
-        smallest_height = jnp.min(2 * jnp.pi / jnp.linalg.norm(self.recvec, axis=1))
-        # rescale accrording to n_lat
-        smallest_height *= (2 * n_lat + 1) / 3  # devide by 3 here to keep default
-        return 5.0 / smallest_height
-
-    def _prepare_lattice(self, n_lat):
-        """Build real-space lattice displacements and self-image constant (internal use).
-
-        Args:
-            n_lat (int): Number of real-space lattice shells.
-
-        Returns:
-            tuple: (lattice_displacements, simg_const).
-        """
-        lattice_displacements = geo.gen_lattice(self.latvec, (2*n_lat+1,)*len(self.latvec))
-        lat_norm = jnp.linalg.norm(lattice_displacements[1:], axis=-1)  # skip 0
-        simg_const = jnp.sum(jax.lax.erfc(self.alpha * lat_norm) / lat_norm)
-        return lattice_displacements, simg_const
-
-    def _prepare_gpoints(self, rckc, g_threshold):
-        """Build G-points and weights, filtering by g_threshold (internal use).
-
-        Uses the same reciprocal-space cutoff as ewald.make_ewald: all G != 0 with
-        |G| < kc, kc = rckc / r_WS, keeping one of each +-G pair (the weights below
-        already count both).
-
-        Args:
-            rckc (float): Product of real- and reciprocal-space cutoffs.
-            g_threshold (float): Drop G-points with weight below this.
-
-        Returns:
-            tuple: (gpoints, gweight, gweight_interlayer).
-        """
-        _, kc = lattice.compute_cutoffs(self.latvec, rckc)
-        kc = self._grow_cutoff_if_too_small(kc, g_threshold)
-        raw_gpoints = geo.get_ksphere(self.recvec, kc, positive=True)
-        raw_gpoints = raw_gpoints[jnp.linalg.norm(raw_gpoints, axis=-1) > 0]  # drop G = 0
-        raw_gweight = calc_gweight(raw_gpoints, self.cellvolume, self.alpha)
-        raw_gweight_interlayer = calc_gweight_interlayer(
-            raw_gpoints, self.cellvolume, self.alpha, self.hz
+        rc, kc, self.alpha = cutoffs(latvec, vg_threshold=vg_threshold, rckc=rckc, hz=hz)
+        self.lat = lattice.make_lattice(latvec, rc, kc)
+        # g points used in the reciprocal sum
+        self.gpoints = self.lat.kvecs(self.latvec)
+        self.gweight = calc_gweight(self.gpoints, self.cellvolume, self.alpha)
+        self.gweight_interlayer = calc_gweight_interlayer(
+            self.gpoints, self.cellvolume, self.alpha, self.hz
         )
-        selected_gidx = jnp.logical_or(
-            (raw_gweight > g_threshold), (raw_gweight_interlayer > g_threshold)
-        )
-        gpoints = raw_gpoints[selected_gidx]
-        gweight = raw_gweight[selected_gidx]
-        gweight_interlayer = raw_gweight_interlayer[selected_gidx]
-        return gpoints, gweight, gweight_interlayer
-
-    def _edge_weight(self, kc):
-        """Largest G-weight (intra- or interlayer) at |G| = kc. Both depend only on |G|.
-
-        A NaN interlayer weight (exp overflow at large |G| * hz) is treated as 0;
-        the true value there is far below any threshold.
-        """
-        g_edge = (kc * self.recvec[0] / jnp.linalg.norm(self.recvec[0]))[None, :]
-        w = jnp.array([calc_gweight(g_edge, self.cellvolume, self.alpha)[0],
-                       calc_gweight_interlayer(g_edge, self.cellvolume, self.alpha, self.hz)[0]])
-        return float(jnp.nanmax(jnp.nan_to_num(w, nan=0.0)))
-
-    def _grow_cutoff_if_too_small(self, kc, g_threshold):
-        """Enlarge kc until G-points at |G| = kc have weight <= g_threshold.
-
-        kc from rckc / r_WS can be too small when alpha is large compared with kc
-        (e.g. a sheared basis, whose shortest height makes the default alpha large,
-        or a user-supplied alpha). Without enlarging, the reciprocal sum would be
-        truncated. Warns when kc is enlarged.
-        """
-        kc0 = kc
-        while self._edge_weight(kc) > g_threshold:
-            kc = kc * 1.25
-        if kc > kc0:
-            warnings.warn(
-                f"reciprocal cutoff enlarged from kc={float(kc0):.3g} to kc={float(kc):.3g} "
-                f"so that G-points above g_threshold are kept (alpha={float(self.alpha):.3g}); "
-                f"increase rckc or lower alpha to avoid this",
-                UserWarning,
-            )
-        return kc
-
-    def const_part(self, charge):
-        """Constant (self + k=0) contribution for the slab Ewald sum.
-
-        Args:
-            charge (array): All particle charges (top then bottom), shape (npart,).
-
-        Returns:
-            tuple: (e_self, e_charged_k0). Self-energy and k=0 background terms.
-        """
-        dm1 = self.latvec.shape[-1] - 1
-        q2_sum = jnp.sum(charge**2)
-        charge_t, charge_b = jnp.split(charge, [self.n_up])
-        e_self = -self.alpha / jnp.sqrt(jnp.pi) * q2_sum
-        denom = dm1 * self.cellvolume * self.alpha**dm1
-        e_charged_k0 = 0.0
-        # double counting; self energy is just 1/2 canceled by self energy defined also comes with 1/2
-        e_charged_k0 = (
-            -(
-                2
-                * jnp.pi ** (dm1 / 2.0)
-                / denom
-                * (jnp.sum(charge_t) ** 2 + jnp.sum(charge_b) ** 2)
-            )
-            / 2
-        )
-        # zero K term of long-range part
-        e_charged_k0 += -(
-            2 * jnp.exp(-((self.alpha * self.hz) ** 2)) * jnp.pi ** (dm1 / 2.0) / denom
-            - 2
-            * jnp.pi
-            * self.hz
-            * jax.lax.erfc(self.alpha * self.hz)
-            / self.cellvolume
-        ) * (jnp.sum(charge_t) * jnp.sum(charge_b))
-        return e_self, e_charged_k0
-
-    def intralayer_real_part(self, charge, pos):
-        """Real-space intralayer contribution for one layer.
-
-        Args:
-            charge (array): Charges of particles in this layer, shape (n,).
-            pos (array): Positions in this layer, shape (n, ndim).
-
-        Returns:
-            float: Real-space intralayer energy for this layer.
-        """
-        disp = geo.displace_matrix(pos, pos, disp_fn=self.disp_fn)
-        rvec = disp[None, :, :, :] + self.lattice_displacements[:, None, None, :]
-        r = jnp.linalg.norm(rvec + jnp.eye(pos.shape[0])[..., None], axis=-1)
-        charge_ij = charge[:, None] * charge[None, :]
-        e_real = jnp.sum(jnp.triu(charge_ij * jax.lax.erfc(self.alpha * r) / r, k=1))
-        e_real += 0.5 * jnp.sum(charge**2) * self.simg_const  # self image
-        return e_real
-
-    def intralayer_recip_part(self, charge, pos):
-        """Reciprocal-space intralayer contribution for one layer.
-
-        Args:
-            charge (array): Charges of particles in this layer, shape (n,).
-            pos (array): Positions in this layer, shape (n, ndim).
-
-        Returns:
-            float: Reciprocal-space intralayer energy for this layer.
-        """
-        sofk_val = sofk.structure_factor(self.gpoints, pos, charge)
-        e_recip = self.gweight @ sofk_val
-        return e_recip
-
-    def interlayer_real_part(self, charge_t, pos_t, charge_b, pos_b):
-        """Real-space interlayer contribution between top and bottom layers.
-
-        Args:
-            charge_t (array): Top layer charges, shape (n_t,).
-            pos_t (array): Top layer positions, shape (n_t, ndim).
-            charge_b (array): Bottom layer charges, shape (n_b,).
-            pos_b (array): Bottom layer positions, shape (n_b, ndim).
-
-        Returns:
-            float: Real-space interlayer energy.
-        """
-        disp = geo.displace_matrix(pos_t, pos_b, disp_fn=self.disp_fn)
-        rvec = disp[None, :, :, :] + self.lattice_displacements[:, None, None, :]
-        r = (jnp.linalg.norm(rvec, axis=-1) ** 2 + self.hz**2) ** 0.5
-        charge_ij = charge_t[:, None] * charge_b[None, :]
-        e_real = jnp.sum(charge_ij * jax.lax.erfc(self.alpha * r) / r)
-        return e_real
-
-    def interlayer_recip_part(self, charge_t, pos_t, charge_b, pos_b):
-        """Reciprocal-space interlayer contribution between top and bottom layers.
-
-        Args:
-            charge_t (array): Top layer charges, shape (n_t,).
-            pos_t (array): Top layer positions, shape (n_t, ndim).
-            charge_b (array): Bottom layer charges, shape (n_b,).
-            pos_b (array): Bottom layer positions, shape (n_b, ndim).
-
-        Returns:
-            float: Reciprocal-space interlayer energy.
-        """
-        g_dot_r_t = self.gpoints @ pos_t.T  # [n_gpoints, n_particle]
-        rhok_t = jnp.exp(1j * g_dot_r_t) @ charge_t  # [n_gpoints,]
-        g_dot_r_b = self.gpoints @ pos_b.T  # [n_gpoints, n_particle]
-        rhok_b = jnp.exp(1j * g_dot_r_b) @ charge_b  # [n_gpoints,]
-        sofk = (rhok_t * rhok_b.conj()).real
-        # factor 2: no double counting for interlayer
-        e_recip = 2 * self.gweight_interlayer @ sofk
-        return e_recip
 
     def energy(self, charge, posn, np=None, nd=None):
         """Total Coulomb energy for the bilayer (all terms).
@@ -415,16 +243,8 @@ class EwaldSumSlab:
         self.n_up = int(np)
         self.n_down = int(nd)
 
-        charge_t, charge_b = jnp.split(charge, [self.n_up])
-        pos_t, pos_b = jnp.split(posn, [self.n_up])
-        return (
-            sum(self.const_part(charge))
-            + self.intralayer_real_part(charge_t, pos_t)
-            + self.intralayer_real_part(charge_b, pos_b)
-            + self.intralayer_recip_part(charge_t, pos_t)
-            + self.intralayer_recip_part(charge_b, pos_b)
-            + self.interlayer_real_part(charge_t, pos_t, charge_b, pos_b)
-            + self.interlayer_recip_part(charge_t, pos_t, charge_b, pos_b)
+        return energy(
+            self.latvec, posn, charge, self.lat, self.alpha, self.hz, self.n_up
         )
 
     def calc_pe(self, elems, r, x):

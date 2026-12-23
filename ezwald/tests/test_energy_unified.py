@@ -4,13 +4,13 @@ import jax
 import numpy as np
 import jax.numpy as jnp
 import pytest
-from jax.scipy.special import erfc
 
 from ezwald import bilayer_sum, ewald, lattice
 from ezwald import geometry as geo
 from ezwald.tests.test_gpoints import (
-    PARITY_CASES, SKEWED_CASES, _phase_iii, _two_particle)
+    PARITY_CASES, SKEWED_CASES, _phase_iii, _tight_legacy_energy, _two_particle)
 
+SQ = jnp.eye(2) * np.sqrt(2.0)
 HEX = np.array([[1.0, 0.0], [0.5, np.sqrt(3) / 2]]) * 1.52
 
 
@@ -25,49 +25,6 @@ def _case(name):
 
 def _displaced(pos, scale=0.07):
     return jnp.asarray(pos + scale * np.random.default_rng(3).normal(size=np.shape(pos)))
-
-
-def _tight_legacy_energy(cell, pos, n_up, hz, g_box=300, g_threshold=1e-14):
-    """Copy of the original EwaldSumSlab sums (3x3 images, box of G), all charges -1."""
-    cell, pos = jnp.asarray(cell), jnp.asarray(pos)
-    recvec = geo.calc_recvec(cell)
-    area = geo.calc_volume(cell)
-    alpha = 5.0 / jnp.min(2 * jnp.pi / jnp.linalg.norm(recvec, axis=1))
-    disp_fn = geo.gen_pbc_disp_fn(cell)
-    images = geo.gen_lattice(cell, (3, 3))
-    top, bot = pos[:n_up], pos[n_up:]
-    nt, nb = len(top), len(bot)
-    # constant part
-    e = -alpha / jnp.sqrt(jnp.pi) * (nt + nb)
-    e -= jnp.sqrt(jnp.pi) / (area * alpha) * (nt**2 + nb**2)
-    e -= (2 * jnp.exp(-(alpha * hz)**2) * jnp.sqrt(jnp.pi) / (area * alpha)
-          - 2 * jnp.pi * hz * erfc(alpha * hz) / area) * nt * nb
-    # real space
-    rimg = jnp.linalg.norm(images[1:], axis=-1)
-    e += 0.5 * (nt + nb) * jnp.sum(erfc(alpha * rimg) / rimg)  # self image
-    for layer in (top, bot):
-        disp = geo.displace_matrix(layer, layer, disp_fn=disp_fn)
-        r = jnp.linalg.norm(disp + images[:, None, None] + jnp.eye(len(layer))[..., None], axis=-1)
-        e += jnp.sum(jnp.triu(erfc(alpha * r) / r, k=1))
-    disp = geo.displace_matrix(top, bot, disp_fn=disp_fn)
-    r = jnp.sqrt(jnp.sum((disp + images[:, None, None])**2, axis=-1) + hz**2)
-    e += jnp.sum(erfc(alpha * r) / r)
-    # reciprocal space
-    g = geo.gen_lattice(recvec, (2 * g_box + 1,) * 2, positive=True)
-    g = g[jnp.any(g != 0, axis=-1)]
-    gnorm = jnp.linalg.norm(g, axis=-1)
-    wintra = 2 * jnp.pi / (area * gnorm) * erfc(gnorm / (2 * alpha))
-    winter = jnp.pi / (area * gnorm) * (
-        jnp.exp(gnorm * hz) * erfc(gnorm / (2 * alpha) + alpha * hz)
-        + jnp.exp(-gnorm * hz) * erfc(gnorm / (2 * alpha) - alpha * hz))
-    winter = jnp.where(jnp.isfinite(winter), winter, 0.0)  # exp overflow: drop G
-    keep = (wintra > g_threshold) | (winter > g_threshold)
-    g, wintra, winter = g[keep], wintra[keep], winter[keep]
-    rho_t = jnp.exp(1j * (g @ top.T)).sum(axis=1)
-    rho_b = jnp.exp(1j * (g @ bot.T)).sum(axis=1)
-    e += wintra @ (jnp.abs(rho_t)**2 + jnp.abs(rho_b)**2)
-    e += 2 * winter @ (rho_t * rho_b.conj()).real
-    return e
 
 
 def _bilayer(cell, pos, n_up, hz, max_rotation=0.0):
@@ -214,3 +171,67 @@ def test_energy_mixed_charges_independent_of_cutoffs():
         mono.append(float(ewald.energy(cell, pos, q, lat, a)))
         bi.append(float(bilayer_sum.energy(cell, pos, q, lat, a, 0.6, 2)))
     assert np.ptp(mono) < 1e-9 and np.ptp(bi) < 1e-9
+
+
+def test_batched_restarts_match_single():
+    cells = jnp.stack([SQ, SQ @ jnp.diag(jnp.array([np.sqrt(3.0), 1 / np.sqrt(3.0)]))])  # square, 3:1
+    hz, q = 0.85, -jnp.ones(2)
+    pos = jnp.stack([_displaced(_two_particle(c)[1]) for c in cells])
+    cuts = [bilayer_sum.cutoffs(c, hz=hz) for c in cells]
+    lats = [lattice.make_lattice(c, rc, kc) for c, (rc, kc, _) in zip(cells, cuts)]
+    assert len(lats[0].gidx) != len(lats[1].gidx)          # the stack is padded
+    alphas = jnp.array([a for _, _, a in cuts])
+    batched = jax.jit(
+        jax.vmap(bilayer_sum.energy, (0, 0, None, 0, 0, None, None)), static_argnums=6
+    )(cells, pos, q, lattice.stack_lattices(lats), alphas, hz, 1)
+    single = jnp.array([bilayer_sum.energy(c, p, q, l, a, hz, 1)
+                        for c, p, l, a in zip(cells, pos, lats, alphas)])
+    assert np.allclose(batched, single, rtol=1e-12, atol=0)
+
+
+# ----- make_ewald and EwaldSumSlab as wrappers -----
+def test_make_ewald_skewed_cell_matches_energy():
+    cell = SKEWED_CASES["skewed_160deg"][0]
+    pos = jnp.array([[0.05, 0.05], [0.95, 0.95]]) @ cell   # in the cell, but far apart
+    ew, rvecs, kvecs = ewald.make_ewald(cell, rckc=60.0)
+    ref = _monolayer(cell, pos)
+    assert abs(ew.sum(pos, -jnp.ones(2), rvecs, kvecs) - ref) <= 1e-10 * abs(ref)
+
+
+def test_ewaldsumslab_deprecations():
+    with pytest.warns(DeprecationWarning):
+        bilayer_sum.EwaldSumSlab(SQ, 0.85, n_lat=2)
+    with pytest.warns(DeprecationWarning):
+        bilayer_sum.EwaldSumSlab(SQ, 0.85, g_threshold=1e-12)
+
+
+@pytest.mark.parametrize("kw", [dict(alpha=3.0), dict(gpoints=jnp.ones((1, 2)))])
+def test_ewaldsumslab_removed_inputs(kw):
+    with pytest.raises(TypeError, match="relax"):
+        bilayer_sum.EwaldSumSlab(SQ, 0.85, **kw)
+
+
+def test_ewaldsumslab_unknown_keyword():
+    with pytest.raises(TypeError, match="unexpected keyword argument 'foo'"):
+        bilayer_sum.EwaldSumSlab(SQ, 0.85, foo=1)
+
+
+def test_ewaldsumslab_traced_cell_raises():
+    with pytest.raises(TypeError, match="relax"):
+        jax.jit(lambda c: bilayer_sum.EwaldSumSlab(c, 0.85).alpha)(SQ)
+
+
+def test_ewaldsumslab_default_threshold():
+    _, _, a = bilayer_sum.cutoffs(SQ, vg_threshold=1e-12, hz=0.85)
+    assert bilayer_sum.EwaldSumSlab(SQ, 0.85).alpha == a
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+@pytest.mark.parametrize("kw", [
+    dict(rckc=30.0, vg_threshold=1e-12),
+    dict(rckc=30.0, g_threshold=1e-12),
+    dict(vg_threshold=1e-12, g_threshold=1e-12),
+])
+def test_ewaldsumslab_conflicting_knobs_raise(kw):
+    with pytest.raises(ValueError):
+        bilayer_sum.EwaldSumSlab(SQ, 0.85, **kw)
