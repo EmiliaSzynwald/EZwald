@@ -25,8 +25,9 @@ def make_ewald(axes, rckc=30.0):
     tuple: (ew, rvecs, kvecs). Ewald instance; real-space lattice displacement
         vectors; reciprocal-space vectors (excluding k=0).
   """
-  rvecs, kvecs = lattice.make_lattice(axes, rckc)
   rc, kc = lattice.compute_cutoffs(axes, rckc)
+  latidx = lattice.lattice_indices(axes, rc, kc)
+  rvecs, kvecs = lattice.transform_lattice(latidx, axes)
   a = alpha(rc, kc)
   ndim = len(axes)
   omega = geo.calc_volume(axes)

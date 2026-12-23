@@ -3,7 +3,15 @@
 import jax
 import numpy as np
 import jax.numpy as jnp
+import pytest
+from ezwald import ewald, lattice
 from ezwald import geometry as geo
+
+SQ = jnp.eye(2) * np.sqrt(2.0)
+
+
+def _as_set(kvecs):
+    return {tuple(k) for k in np.round(np.asarray(kvecs), 8).tolist()}
 
 
 def test_reduce_basis_sheared():
@@ -46,3 +54,70 @@ def test_cell_stretch_jit_vmap():
     smin, smax = stretch(np.eye(2), cells)
     assert np.allclose(smin, [0.5, 1.0])
     assert np.allclose(smax, [2.0, 3.0])
+
+
+def test_make_lattice_fixed_cell_matches_ksphere():
+    rc, kc, _ = ewald.cutoffs(SQ)
+    lat = lattice.make_lattice(SQ, rc, kc)
+    kv = lat.kvecs(SQ)
+    ref = geo.get_ksphere(geo.calc_recvec(SQ), kc, positive=True)
+    assert _as_set(kv) == _as_set(ref[jnp.linalg.norm(ref, axis=1) > 0])
+
+
+def test_make_lattice_rejects_rc_beyond_rotation_budget():
+    rc, kc, _ = ewald.cutoffs(SQ)
+    with pytest.raises(ValueError, match="max_rotation"):
+        lattice.make_lattice(SQ, rc, kc, 30.0)
+    rc, kc, _ = ewald.cutoffs(SQ, max_rotation=30.0)
+    lattice.make_lattice(SQ, rc, kc, 30.0)
+
+
+def test_covers_within_and_beyond_budget():
+    rc, kc, _ = ewald.cutoffs(SQ, max_rotation=30.0)
+    lat = lattice.make_lattice(SQ, rc, kc, max_rotation=30.0)
+    shear = lambda g: SQ @ jnp.array([[1.0, 0.0], [g, 1.0]])
+    assert lat.covers(shear(np.tan(np.radians(25))))
+    assert not lat.covers(shear(np.tan(np.radians(70))))
+
+
+def test_covers_rigid_rotation():
+    rc, kc, _ = ewald.cutoffs(SQ, max_rotation=30.0)
+    lat = lattice.make_lattice(SQ, rc, kc, max_rotation=30.0)
+    R = jnp.array([[0.0, 1.0], [-1.0, 0.0]])
+    assert lat.covers(SQ @ R)
+
+
+def test_covers_zero_padding():
+    rc, kc, _ = ewald.cutoffs(SQ)
+    lat = lattice.make_lattice(SQ, rc, kc)
+    t = 0.7; R = jnp.array([[np.cos(t), np.sin(t)], [-np.sin(t), np.cos(t)]])
+    assert lat.covers(SQ) and lat.covers(SQ @ R)
+    assert not lat.covers(SQ @ jnp.array([[1.0, 0.0], [0.1, 1.0]]))
+
+
+def test_stack_lattices_pads_with_mask():
+    c2 = jnp.diag(jnp.array([np.sqrt(6.0), np.sqrt(2 / 3)]))
+    l1 = lattice.make_lattice(SQ, *ewald.cutoffs(SQ)[:2]); l2 = lattice.make_lattice(c2, *ewald.cutoffs(c2)[:2])
+    st = lattice.stack_lattices([l1, l2])
+    assert st.gidx.shape[0] == 2 and st.gmask[0].sum() == l1.gidx.shape[0] and st.gmask[1].sum() == l2.gidx.shape[0]
+    assert np.array_equal(st.gidx[0][st.gmask[0]], l1.gidx) and np.array_equal(st.gidx[1][st.gmask[1]], l2.gidx)
+
+
+def test_covered_cell_keeps_every_g():
+    cell0 = jnp.array([[1.0, 0.0], [5.0, 1.0]])             # skewed basis of a square lattice
+    rc, kc, _ = ewald.cutoffs(cell0, max_rotation=30.0)
+    lat = lattice.make_lattice(cell0, rc, kc, max_rotation=30.0)
+    cell = cell0 @ jnp.array([[1.0, 0.0], [np.tan(np.radians(30.0)), 1.0]])
+    assert lat.covers(cell)
+    need = geo.get_ksphere(geo.calc_recvec(cell), kc)
+    need = need[jnp.linalg.norm(need, axis=1) > 0]
+    have = lat.kvecs(cell)
+    assert _as_set(need) <= _as_set(jnp.concatenate([have, -have]) + 0.0)
+
+
+def test_covers_vmap_stacked():
+    c2 = jnp.diag(jnp.array([np.sqrt(6.0), np.sqrt(2 / 3)]))
+    lats = [lattice.make_lattice(c, *ewald.cutoffs(c)[:2]) for c in (SQ, c2)]
+    cells = jnp.stack([SQ, c2 @ jnp.array([[1.0, 0.0], [0.1, 1.0]])])
+    covered = jax.jit(jax.vmap(lattice.Lattice.covers))(lattice.stack_lattices(lats), cells)
+    assert covered.tolist() == [True, False]
