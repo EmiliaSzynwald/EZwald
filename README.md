@@ -13,6 +13,7 @@ EZwald is an easy-to-use Ewald summation code for quasi-two-dimensional charged 
 - `ezwald.ewald`: Ewald summation for a single 2D layer
 - `ezwald.bilayer_sum`: Ewald summation for a bilayer with adjustable layer spacing
 - `ezwald.lattice`: simulation cells, reciprocal lattices, and real- and reciprocal-space grids
+- `ezwald.relax`: relaxation of particle positions and cell shape at fixed area; `max_rotation` sets how far (in degrees of simple shear) the cell may deform from its start, and `vg_threshold` sets the accuracy of the sums
 
 ## Installation and Usage
 
