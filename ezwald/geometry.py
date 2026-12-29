@@ -1,12 +1,10 @@
 """Geometry and lattice utilities for periodic systems.
 
 This module provides functions for reciprocal vectors, cell volumes,
-Bravais lattice generation, minimum-image convention (PBC displacement),
-and k-space sampling. Used by the Ewald and lattice modules.
+Bravais lattice generation, and k-space sampling. Used by the Ewald and lattice modules.
 """
 
 from typing import Sequence
-import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -75,20 +73,6 @@ def gen_indices(ticks, positive: bool = False):
             sel = sel & ~(jnp.all(idx[:, :l] == 0, axis=1) & (idx[:, l] < 0))
         idx = idx[sel]
     return idx
-
-
-def gen_kvecs(recvec, mesh: Sequence[int]):
-    """Generate reciprocal-space grid from reciprocal lattice vectors and mesh.
-
-    Args:
-        recvec (array): Reciprocal lattice vectors (rows), shape (ndim, ndim).
-        mesh (Sequence[int]): Number of k-points per dimension.
-
-    Returns:
-        array: k-vectors in Cartesian coordinates, shape (prod(mesh), ndim).
-    """
-    ticks = gen_ticks(mesh)
-    return gen_indices(ticks) @ recvec
 
 
 def gen_lattice(latvec, mesh: Sequence[int], kspace: bool = True, positive: bool = False):
@@ -247,101 +231,7 @@ def tile(pos, mesht, cell):
     return pos1
 
 
-##### Minimum Image Convention #####
-def determine_cell_type(latvec, ortho_tol=1e-10) -> str:
-    """Classify cell as diagonal, orthogonal, or general for PBC dispatch.
-
-    Args:
-        latvec (array): Lattice vectors (rows), shape (ndim, ndim).
-        ortho_tol (float): Tolerance for zero off-diagonal elements. Default 1e-10.
-
-    Returns:
-        str: One of "diagonal", "orthogonal", "general".
-    """
-    is_diagonal = jnp.all(jnp.abs(latvec - jnp.diag(jnp.diag(latvec))) < ortho_tol)
-    if is_diagonal:
-        return "diagonal"
-    is_orthogonal = jnp.all(jnp.abs(jnp.triu(latvec @ latvec.T, k=1)) < ortho_tol)
-    if is_orthogonal:
-        return "orthogonal"
-    return "general"
-
-
-def gen_pbc_disp_fn(latvec, mode="auto"):
-    """Build a minimum-image displacement function for the given cell.
-
-    Args:
-        latvec (array): Lattice vectors (rows), shape (ndim, ndim).
-        mode (str): "auto" (detect from latvec), "diagonal", "orthogonal", or
-            "general". Default "auto".
-
-    Returns:
-        callable: (xa, xb) -> disp. Minimum-image vector xa - xb (or equivalent
-            for general cells). Inputs/outputs are (ndim,) arrays.
-
-    Raises:
-        ValueError: If mode is not recognized.
-    """
-    latvec = jnp.asarray(latvec)
-    mode = mode.lower()
-    if mode == "auto":
-        ortho_tol = 1e-10
-        mode = determine_cell_type(latvec, ortho_tol=ortho_tol)
-    # diagonal cell
-    if mode.startswith("diag"):
-        latdiag = jnp.diagonal(latvec)
-        def diagonal_disp(xa, xb):
-            frac_disp = xa / latdiag - xb / latdiag
-            shifted_frac_disp = frac_disp - jnp.rint(frac_disp)
-            return shifted_frac_disp * latdiag
-        return diagonal_disp
-    # orthogonal cell
-    if mode.startswith("orth"):
-        invvec = jnp.linalg.inv(latvec)
-        def orthogonal_disp(xa, xb):
-            frac_disp = xa @ invvec - xb @ invvec
-            shifted_frac_disp = frac_disp - jnp.rint(frac_disp)
-            return shifted_frac_disp @ latvec
-        return orthogonal_disp
-    # general cell
-    if mode.startswith("gen"):
-        n_lat = 1
-        mesh = (2*n_lat+1,)*len(latvec)
-        images = gen_lattice(latvec, mesh)
-        invvec = jnp.linalg.inv(latvec)
-        def xpbc(x):  # wrap position into simulation cell
-            f = x @ invvec
-            return (f % 1) @ latvec
-        def monoclinic_disp(xa, xb):
-            disps = (xpbc(xa) - xpbc(xb))[None] + images
-            dists = jnp.linalg.norm(disps, axis=-1)
-            idx = jnp.argmin(dists)
-            return disps[idx]
-        return monoclinic_disp
-    # fail to recognize mode
-    raise ValueError(f"unknown mode for gen_pbc_disp_fn: {mode}")
-
-
-def displace_matrix(xa, xb, disp_fn=None):
-    """Pairwise displacement matrix with optional PBC minimum image.
-
-    Args:
-        xa (array): First set of positions, shape (na, ndim).
-        xb (array): Second set of positions, shape (nb, ndim).
-        disp_fn (callable, optional): (x1, x2) -> disp. If None, use plain
-            difference xa - xb (no PBC).
-
-    Returns:
-        array: Displacement xa[i] - xb[j] (or minimum-image equivalent if
-            disp_fn is set), shape (na, nb, ndim).
-    """
-    if disp_fn is None:
-        return jnp.expand_dims(xa, -2) - jnp.expand_dims(xb, -3)
-    else:
-        return jax.vmap(jax.vmap(disp_fn, (None, 0)), (0, None))(xa, xb)
-
-
-def get_nvecs(axes, pos, atol=1e-10):
+def get_nvecs(axes, pos):
     """Find integer vectors of lattice positions from unit cell.
 
     Computes n such that pos ≈ n @ axes (rounded to nearest integer).
@@ -349,7 +239,6 @@ def get_nvecs(axes, pos, atol=1e-10):
     Args:
         axes (array): Lattice vectors (rows), shape (ndim, ndim).
         pos (array): Positions in Cartesian coordinates, shape (..., ndim).
-        atol (float): Not used. Default 1e-10.
 
     Returns:
         array: Miller indices (integers), same shape as pos.
@@ -357,7 +246,6 @@ def get_nvecs(axes, pos, atol=1e-10):
     inv_axes = jnp.linalg.inv(axes)
     ncands = pos @ inv_axes
     nvecs = jnp.rint(ncands).astype(int)
-    # Optional check omitted for JAX performance, relying on logic
     return nvecs
 
 

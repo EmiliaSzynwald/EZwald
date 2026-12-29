@@ -6,13 +6,10 @@ values for different layer separations and cell types.
 
 import numpy as np
 import pytest
-import os
 
 import jax.numpy as jnp
-import sys
 from ezwald import bilayer_sum
 from ezwald import geometry as geo
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
 
 test_cases_staggered_square = [
     (0.2404040404040404, -1.575227519156419),

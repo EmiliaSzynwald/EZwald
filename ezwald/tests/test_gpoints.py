@@ -1,7 +1,7 @@
 """Tests for the reciprocal-space G-point set used by the bilayer (slab) Ewald sum.
 
-The bilayer G-points follow the same rule as ewald.make_ewald: every half-space
-G != 0 with |G| < kc, kc from ewald.cutoffs.
+The bilayer G-points are every half-space G != 0 with |G| < kc, with kc from
+bilayer_sum.cutoffs (set by vg_threshold, or by rckc if given).
 """
 
 import numpy as np
@@ -42,18 +42,27 @@ def test_get_ksphere_default_unchanged():
     assert geo.get_ksphere(raxes, 25.0).shape == geo.get_ksphere(raxes, 25.0, positive=False).shape
 
 
-# ----- Bilayer G-points built with the make_ewald cutoff rule -----
+# ----- Bilayer G-points built with bilayer_sum.cutoffs -----
 from ezwald import bilayer_sum, lattice
 
 
-def _tight_legacy_energy(cell, pos, n_up, hz, g_box=300, g_threshold=1e-14):
+def _tight_legacy_energy(cell, pos, n_up, hz, g_box=300, min_gweight=1e-14):
     """Copy of the original EwaldSumSlab sums (3x3 images, box of G), all charges -1."""
     cell, pos = jnp.asarray(cell), jnp.asarray(pos)
     recvec = geo.calc_recvec(cell)
     area = geo.calc_volume(cell)
     alpha = 5.0 / jnp.min(2 * jnp.pi / jnp.linalg.norm(recvec, axis=1))
-    disp_fn = geo.gen_pbc_disp_fn(cell)
     images = geo.gen_lattice(cell, (3, 3))
+
+    def nearest_image(xa, xb):
+        """xa[i] - xb[j] as its shortest image: wrap both into the cell, then
+        pick the closest of the 3x3 neighbor shifts (the old "general" mode)."""
+        inv = jnp.linalg.inv(cell)
+        wa, wb = ((xa @ inv) % 1) @ cell, ((xb @ inv) % 1) @ cell
+        d = (wa[:, None] - wb[None, :])[..., None, :] + images  # (na, nb, 9, 2)
+        idx = jnp.argmin(jnp.linalg.norm(d, axis=-1), axis=-1)
+        return jnp.take_along_axis(d, idx[..., None, None], axis=-2)[..., 0, :]
+
     top, bot = pos[:n_up], pos[n_up:]
     nt, nb = len(top), len(bot)
     # constant part
@@ -65,10 +74,10 @@ def _tight_legacy_energy(cell, pos, n_up, hz, g_box=300, g_threshold=1e-14):
     rimg = jnp.linalg.norm(images[1:], axis=-1)
     e += 0.5 * (nt + nb) * jnp.sum(erfc(alpha * rimg) / rimg)  # self image
     for layer in (top, bot):
-        disp = geo.displace_matrix(layer, layer, disp_fn=disp_fn)
+        disp = nearest_image(layer, layer)
         r = jnp.linalg.norm(disp + images[:, None, None] + jnp.eye(len(layer))[..., None], axis=-1)
         e += jnp.sum(jnp.triu(erfc(alpha * r) / r, k=1))
-    disp = geo.displace_matrix(top, bot, disp_fn=disp_fn)
+    disp = nearest_image(top, bot)
     r = jnp.sqrt(jnp.sum((disp + images[:, None, None])**2, axis=-1) + hz**2)
     e += jnp.sum(erfc(alpha * r) / r)
     # reciprocal space
@@ -80,7 +89,7 @@ def _tight_legacy_energy(cell, pos, n_up, hz, g_box=300, g_threshold=1e-14):
         jnp.exp(gnorm * hz) * erfc(gnorm / (2 * alpha) + alpha * hz)
         + jnp.exp(-gnorm * hz) * erfc(gnorm / (2 * alpha) - alpha * hz))
     winter = jnp.where(jnp.isfinite(winter), winter, 0.0)  # exp overflow: drop G
-    keep = (wintra > g_threshold) | (winter > g_threshold)
+    keep = (wintra > min_gweight) | (winter > min_gweight)
     g, wintra, winter = g[keep], wintra[keep], winter[keep]
     rho_t = jnp.exp(1j * (g @ top.T)).sum(axis=1)
     rho_b = jnp.exp(1j * (g @ bot.T)).sum(axis=1)
@@ -124,7 +133,7 @@ def test_energy_matches_legacy_gpoints(name):
         cell, pos, n_up, n_down = _two_particle(cell)
     charge = -jnp.ones(n_up + n_down)
     new = bilayer_sum.EwaldSumSlab(cell, hz)
-    e_new = float(new.energy(charge, jnp.asarray(pos), np=n_up, nd=n_down))
+    e_new = float(new.energy(charge, jnp.asarray(pos), np=n_up))
     e_old = float(_tight_legacy_energy(cell, pos, n_up, hz))
     assert abs(e_new - e_old) <= 1e-10 * abs(e_old)
 
@@ -167,6 +176,6 @@ def test_energy_matches_legacy_gpoints_skewed(name):
     cell, pos, n_up, n_down = _two_particle(cell)
     charge = -jnp.ones(n_up + n_down)
     new = bilayer_sum.EwaldSumSlab(cell, hz)
-    e_new = float(new.energy(charge, jnp.asarray(pos), np=n_up, nd=n_down))
+    e_new = float(new.energy(charge, jnp.asarray(pos), np=n_up))
     e_old = float(_tight_legacy_energy(cell, pos, n_up, hz))
     assert abs(e_new - e_old) <= 1e-10 * abs(e_old)

@@ -5,8 +5,6 @@ periodic boundary conditions in-plane and open boundaries out-of-plane.
 Used for bilayer materials (e.g. twisted bilayers) and slab geometries.
 """
 
-import warnings
-
 import jax
 import jax.numpy as jnp
 from jax.scipy.special import log_ndtr
@@ -146,15 +144,10 @@ class EwaldSumSlab:
         self,
         latvec,
         hz,
-        n_up= None,
-        n_down= None,
         attractive=False,
-        n_lat=None,
         rckc=None,
         *,
         vg_threshold=None,
-        disp_fn_mode='auto',
-        g_threshold=None,
         **removed,
     ):
         """Initialize the slab Ewald class: cutoffs, frozen lattice, and reciprocal G-points.
@@ -165,21 +158,14 @@ class EwaldSumSlab:
         Args:
             latvec (array): In-plane lattice vectors (rows), shape (2, 2).
             hz (float): Interlayer separation (non-negative).
-            n_up (int, optional): Number of particles in top layer; used if charge/pos
-                split differs from half-and-half. Default None (inferred in energy()).
-            n_down (int, optional): Number of particles in bottom layer. Default None.
             attractive (bool): If True, interlayer interaction is attractive
                 (opposite charges). Default False (repulsive).
-            n_lat (int, optional): Deprecated and ignored.
             rckc (float, optional): See cutoffs; excludes vg_threshold. Default None.
             vg_threshold (float, optional): See cutoffs. Default None, meaning 1e-12
                 if rckc is also None.
-            disp_fn_mode (str): Ignored.
-            g_threshold (float, optional): Deprecated alias of vg_threshold.
 
         Raises:
-            ValueError: If hz < 0, or if more than one of rckc, vg_threshold and
-                g_threshold is given.
+            ValueError: If hz < 0, or if both rckc and vg_threshold are given.
             TypeError: If latvec is traced, or alpha or gpoints is given.
         """
         for name in removed:
@@ -191,15 +177,6 @@ class EwaldSumSlab:
             raise TypeError(
                 f"EwaldSumSlab.__init__() got an unexpected keyword argument '{name}'"
             )
-        if n_lat is not None:
-            warnings.warn("n_lat is deprecated and ignored", DeprecationWarning, stacklevel=2)
-        if g_threshold is not None:
-            warnings.warn(
-                "g_threshold is deprecated, use vg_threshold", DeprecationWarning, stacklevel=2
-            )
-            if vg_threshold is not None:
-                raise ValueError("give at most one of vg_threshold and g_threshold")
-            vg_threshold = g_threshold
         if isinstance(latvec, jax.core.Tracer):
             raise TypeError(
                 "EwaldSumSlab needs a concrete cell, not a traced one. To vary the cell, "
@@ -207,13 +184,12 @@ class EwaldSumSlab:
             )
         self.latvec = jnp.asarray(latvec)
         if hz < 0:
-            raise ValueError("hz must be positive")
+            raise ValueError("hz must be non-negative")
         self.hz = hz
         self.chargefactor = 1.0
         if attractive:
             self.chargefactor = -1.0
 
-        self.recvec = geo.calc_recvec(latvec)
         self.cellvolume = geo.calc_volume(latvec)
         rc, kc, self.alpha = cutoffs(latvec, vg_threshold=vg_threshold, rckc=rckc, hz=hz)
         self.lat = lattice.make_lattice(latvec, rc, kc)
@@ -224,24 +200,21 @@ class EwaldSumSlab:
             self.gpoints, self.cellvolume, self.alpha, self.hz
         )
 
-    def energy(self, charge, posn, np=None, nd=None):
+    def energy(self, charge, posn, np=None):
         """Total Coulomb energy for the bilayer (all terms).
 
         Args:
             charge (array): Charges (first n_up = top, rest = bottom), shape (npart,).
             posn (array): Positions (first n_up = top, rest = bottom), shape (npart, ndim).
-            np (int, optional): Number of particles in top layer. Default None (npart // 2).
-            nd (int, optional): Number of particles in bottom layer. Default None (npart - np).
+            np (int, optional): Number of particles in top layer; all remaining
+                particles are the bottom layer. Default None (npart // 2).
 
         Returns:
             float: Total slab Ewald Coulomb energy.
         """
         if np is None:
              np = len(posn) // 2
-        if nd is None:
-            nd = len(posn) - np
         self.n_up = int(np)
-        self.n_down = int(nd)
 
         return energy(
             self.latvec, posn, charge, self.lat, self.alpha, self.hz, self.n_up

@@ -2,9 +2,8 @@
 """Demo: Ewald geometry optimization for a 2D Wigner crystal.
 
 Minimizes the Coulomb energy of point charges in a 2D periodic cell with
-respect to the cell angle (and optionally positions). Uses JAX for
-differentiation and optax for optimization. Run with --verbose for
-timing; --gpu to use GPU if available.
+respect to the cell shape (at fixed area) and the positions, using
+ezwald.relax. Run with --verbose for timing; --gpu to use GPU if available.
 """
 
 import numpy as np
@@ -12,10 +11,10 @@ from time import time
 
 
 def main():
-  """Parse arguments, build Ewald setup, and run geometry optimization.
+  """Parse arguments and run geometry optimization.
 
-  Creates a 2D triangular lattice, builds Ewald + lattice, and minimizes
-  total Coulomb energy w.r.t. cell angle (and positions if randomized).
+  Prints the energy of the ideal triangular crystal for reference, then relaxes
+  randomly placed particles, starting from a square cell of the same area.
   Saves axes and positions before/after to axes0.dat, pos0.dat, axes1.dat, pos1.dat.
 
   Returns:
@@ -25,12 +24,13 @@ def main():
   parser = ArgumentParser()
   parser.add_argument('--seed', type=int, default=52)
   parser.add_argument('--nx', '-n', type=int, default=3)
-  parser.add_argument('--rckc', '-c', type=float, default=30.)
-  parser.add_argument('--lr', type=float, default=0.2)
+  parser.add_argument('--vg_threshold', '-vg', type=float, default=1e-12)
+  parser.add_argument('--max_rotation', '-rot', type=float, default=60.)
+  parser.add_argument('--lr', type=float, default=0.01)
   parser.add_argument('--gradient_clip', '-clip', type=float, default=1.0)
-  parser.add_argument('--decay_steps', '-ds', type=int, default=1000)
+  parser.add_argument('--decay_steps', '-ds', type=int, default=200)
   parser.add_argument('--decay_rate', '-dr', type=float, default=0.5)
-  parser.add_argument('--nstep', '-r', type=int, default=1000)
+  parser.add_argument('--nstep', '-r', type=int, default=2000)
   parser.add_argument('--verbose', '-v', action='store_true')
   parser.add_argument('--gpu',action='store_true')
   args = parser.parse_args()
@@ -40,80 +40,33 @@ def main():
     os.environ['JAX_PLATFORM_NAME'] = 'cpu'
   import jax
   import jax.numpy as jnp
-  from ezwald import ewald, lattice, geometry as geo
+  import optax
+  from ezwald import ewald, lattice, relax, geometry as geo
   print(jax.devices())
   rng = np.random.default_rng(args.seed)
 
-  ndim = 2
-  axes = nx*np.eye(ndim)
-  rc, kc = lattice.compute_cutoffs(axes, args.rckc)
-  latidx = lattice.lattice_indices(axes, rc, kc)
-  mesh = (nx,)*ndim
-  latvec = axes / np.array(mesh)[:, None]
-  pos = geo.gen_lattice(latvec, mesh, kspace=False)
-  print('N=',len(pos))
-  charge = -jnp.ones(len(pos))
-
-  area = geo.calc_volume(axes)
-
-  def make_cell(theta, area):
-    """Build 2D lattice vectors from cell angle and fixed area (rhombus).
-
-    Args:
-      theta (float): Angle between lattice vectors (radians).
-      area (float): Cell area (held constant).
-
-    Returns:
-      array: Lattice vectors in row-major (rows are a, b), shape (2, 2).
-    """
-    a = (area/jnp.sin(theta))**0.5
-    axes = a*jnp.array([
-      [1, 0],
-      [jnp.cos(theta), jnp.sin(theta)],
-    ])
-    return axes
-
-  ew = ewald.Ewald(ewald.alpha(rc, kc), ndim, area)
-
-  @jax.jit
-  def loss(params):
-    theta, pos = params
-    axes = make_cell(theta, area)
-    rvecs, kvecs = lattice.transform_lattice(latidx, axes)
-    return ew.sum(pos, charge, rvecs, kvecs)
-
-  grad_fn = jax.jit(jax.value_and_grad(loss))
+  # square box with one particle per unit area
+  axes0 = nx*np.eye(2)
+  npart = nx*nx
+  print('N=', npart)
+  charge = -jnp.ones(npart)
+  area = geo.calc_volume(axes0)
 
   # ideal triangular crystal
-  theta = 120./180*np.pi
-  axes = make_cell(theta, area)
-  mesh = (nx,)*ndim
-  latvec = axes / np.array(mesh)[:, None]
-  pos = geo.gen_lattice(latvec, mesh, kspace=False)
-  params = (theta, pos)
+  a = (area/np.sin(np.pi/3))**0.5
+  axes_tri = a*np.array([[1, 0], [0.5, 3**0.5/2]])
+  pos_tri = geo.gen_lattice(axes_tri/nx, (nx, nx), kspace=False)
+  rc, kc, alpha = ewald.cutoffs(axes_tri, vg_threshold=args.vg_threshold)
+  lat = lattice.make_lattice(axes_tri, rc, kc)
+  ref = ewald.energy(axes_tri, pos_tri, charge, lat, alpha)
+  print('expect: E = %f' % ref)
 
-  if args.verbose:
-    # timing tests
-    tick = time()
-    grad_fn(params)
-    tock = time()
-    dt = tock-tick
-    print('before JIT', dt, 's per call')
+  # initialize random particles in the square box
+  pos0 = rng.random((npart, 2)) @ axes0
+  np.savetxt('axes0.dat', axes0)
+  np.savetxt('pos0.dat', pos0)
 
-    dt = 0
-    nrun = 5
-    for i in range(nrun):
-      pos = rng.random(pos.shape)
-      tick = time()
-      params = (theta, pos)
-      grad_fn(params)
-      tock = time()
-      dt += tock-tick
-    print('after JIT', dt/nrun, 's per call')
-    assert 0
-
-  # geomtry optimization
-  import optax
+  # geometry optimization
   schedule = optax.exponential_decay(
     args.lr,
     args.decay_steps,
@@ -123,50 +76,28 @@ def main():
     optax.clip(args.gradient_clip),
     optax.adam(schedule),
   )
+  chunk = 20  # steps between callbacks
 
-  def fit(params, optimizer):
-    """Run gradient-based optimization to minimize loss w.r.t. params.
+  def report(ichunk, cells, energies):
+    """Print the energy every 100 steps."""
+    nstep = (ichunk+1)*chunk
+    if nstep % 100 == 0:
+      print(f'step {nstep}, energy: {energies[0]}')
 
-    Args:
-      params (tuple): Initial (theta, pos). Cell angle and particle positions.
-      optimizer (optax.GradientTransformation): Optimizer (e.g. Adam).
-
-    Returns:
-      tuple: Optimized (theta, pos) after nstep steps.
-    """
-    @jax.jit
-    def step(params, opt_state):
-      loss_value, grads = grad_fn(params)
-      updates, opt_state = optimizer.update(grads, opt_state, params)
-      params = optax.apply_updates(params, updates)
-      return params, opt_state, loss_value
-    opt_state = optimizer.init(params)
-    for i in range(args.nstep):
-      params, opt_state, loss_value = step(params, opt_state)
-      if i % 100 == 0:
-        print(f'step {i}, loss: {loss_value}')
-    return params
-
-  ref = loss(params)
-  print('expect: E = %f, theta = %d' % (ref, theta/np.pi*180))
-
-  # initialize random particles in a square box
-  theta0 = 90./180*np.pi
-  axes0 = make_cell(theta0, area)
-  fracs = rng.random(pos.shape)
-  pos0 = np.dot(fracs, axes0)
-  np.savetxt('axes0.dat', axes0)
-  np.savetxt('pos0.dat', pos0)
-  params0 = (theta0, pos0)
-
-  params1 = fit(params0, optimizer)
+  tick = time()
+  result = relax(
+    axes0, pos0, charge, max_rotation=args.max_rotation,
+    vg_threshold=args.vg_threshold, optimizer=optimizer, nstep=args.nstep,
+    chunk=chunk, callback=report)
+  if args.verbose:
+    print('relax took %.1f s' % (time()-tick))
 
   # save optimized geometry
-  theta1, pos1 = params1
-  axes1 = make_cell(theta1, area)
+  axes1, pos1 = result.cell[0], result.pos[0]
   np.savetxt('axes1.dat', axes1)
   np.savetxt('pos1.dat', geo.pos_in_axes(axes1, pos1))
-  print('optimized theta = %.1f' % (theta1/np.pi*180))
+  print('status:', result.status[0])
+  print('optimized: E = %f' % result.energy[0])
 
 if __name__ == '__main__':
   main()

@@ -10,8 +10,8 @@ EZwald is an easy-to-use Ewald summation code for quasi-two-dimensional charged 
 
 ## Features
 
-- `ezwald.ewald`: Ewald summation for a single 2D layer
-- `ezwald.bilayer_sum`: Ewald summation for a bilayer with adjustable layer spacing
+- `ezwald.ewald`: Ewald summation for a single 2D layer; `ewald.energy` gives the total energy as a function of cell and positions (jit-safe and differentiable), and `ewald.cutoffs` chooses the real- and reciprocal-space cutoffs and splitting parameter from an accuracy target `vg_threshold`
+- `ezwald.bilayer_sum`: Ewald summation for a bilayer with adjustable layer spacing; `bilayer_sum.energy` and `bilayer_sum.cutoffs` work the same way as their monolayer counterparts
 - `ezwald.lattice`: simulation cells, reciprocal lattices, and real- and reciprocal-space grids
 - `ezwald.relax`: relaxation of particle positions and cell shape at fixed area; `max_rotation` sets how far (in degrees of simple shear) the cell may deform from its start, and `vg_threshold` sets the accuracy of the sums
 
@@ -26,7 +26,7 @@ pip install ezwald
 The tutorials also use `matplotlib` and `scipy`:
 
 ```bash
-pip install matplotlib pandas
+pip install matplotlib scipy
 ```
 
 To run the tests, clone the repository and run:
@@ -46,6 +46,7 @@ The [`tutorials/`](tutorials/) folder also contains ready-to-run examples that r
 |---|---|
 | [`monolayer_energy_validation.ipynb`](tutorials/monolayer_energy_validation.ipynb) | Compares EZwald energies for four 2D lattices with the values of Bonsall & Maradudin (1977) |
 | [`bilayer_optimization.ipynb`](tutorials/bilayer_optimization.ipynb) | Finds the ground-state bilayer lattice by optimization and compares it with Goldoni & Peeters (1996) |
+| [`bilayer_defects.ipynb`](tutorials/bilayer_defects.ipynb) | Relaxes vacancy, interstitial, and interstitial-vacancy point defects in a bilayer and compares them with Zhuang & Esterlis (2025) |
 
 ## License
 

@@ -198,13 +198,6 @@ def test_make_ewald_skewed_cell_matches_energy():
     assert abs(ew.sum(pos, -jnp.ones(2), rvecs, kvecs) - ref) <= 1e-10 * abs(ref)
 
 
-def test_ewaldsumslab_deprecations():
-    with pytest.warns(DeprecationWarning):
-        bilayer_sum.EwaldSumSlab(SQ, 0.85, n_lat=2)
-    with pytest.warns(DeprecationWarning):
-        bilayer_sum.EwaldSumSlab(SQ, 0.85, g_threshold=1e-12)
-
-
 @pytest.mark.parametrize("kw", [dict(alpha=3.0), dict(gpoints=jnp.ones((1, 2)))])
 def test_ewaldsumslab_removed_inputs(kw):
     with pytest.raises(TypeError, match="relax"):
@@ -226,12 +219,6 @@ def test_ewaldsumslab_default_threshold():
     assert bilayer_sum.EwaldSumSlab(SQ, 0.85).alpha == a
 
 
-@pytest.mark.filterwarnings("ignore::DeprecationWarning")
-@pytest.mark.parametrize("kw", [
-    dict(rckc=30.0, vg_threshold=1e-12),
-    dict(rckc=30.0, g_threshold=1e-12),
-    dict(vg_threshold=1e-12, g_threshold=1e-12),
-])
-def test_ewaldsumslab_conflicting_knobs_raise(kw):
+def test_ewaldsumslab_conflicting_knobs_raise():
     with pytest.raises(ValueError):
-        bilayer_sum.EwaldSumSlab(SQ, 0.85, **kw)
+        bilayer_sum.EwaldSumSlab(SQ, 0.85, rckc=30.0, vg_threshold=1e-12)
